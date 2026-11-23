@@ -125,6 +125,22 @@ assert.equal(normalizeProfile({ link: { idleMs: 5000 } }).link.udpAssociateIdleM
 assert.equal(normalizeProfile({ link: { idleMs: 5000 } }).link.idleMs, 5000);
 assert.equal(normalizeProfile({ link: { udpAssociateIdleMs: 50 } }).link.udpAssociateIdleMs, 120000);
 assert.equal(normalizeProfile({ link: { udpAssociateIdleMs: 600001 } }).link.udpAssociateIdleMs, 120000);
+assert.equal(defaultProfile().link.udpOpenQueuePackets, 32);
+assert.equal(defaultProfile().link.udpOpenQueueBytes, 65536);
+assert.equal(defaultProfile().link.udpQueueTtlMs, 1000);
+assert.equal(defaultProfile().link.udpRebuildWaitMs, 3000);
+assert.equal(normalizeProfile({}).link.udpOpenQueuePackets, 32);
+assert.equal(normalizeProfile({ link: { udpOpenQueuePackets: 0 } }).link.udpOpenQueuePackets, 32);
+assert.equal(normalizeProfile({ link: { udpOpenQueuePackets: 1025 } }).link.udpOpenQueuePackets, 32);
+assert.equal(normalizeProfile({ link: { udpOpenQueuePackets: 8 } }).link.udpOpenQueuePackets, 8);
+assert.equal(normalizeProfile({ link: { udpOpenQueueBytes: 2048 } }).link.udpOpenQueueBytes, 2048);
+assert.equal(normalizeProfile({ link: { udpOpenQueueBytes: 1048577 } }).link.udpOpenQueueBytes, 65536);
+assert.equal(normalizeProfile({ link: { udpQueueTtlMs: 50 } }).link.udpQueueTtlMs, 50);
+assert.equal(normalizeProfile({ link: { udpQueueTtlMs: 60001 } }).link.udpQueueTtlMs, 1000);
+assert.equal(normalizeProfile({ link: { udpRebuildWaitMs: 99 } }).link.udpRebuildWaitMs, 3000);
+assert.equal(normalizeProfile({ link: { udpRebuildWaitMs: 4000 } }).link.udpRebuildWaitMs, 4000);
+assert.equal(normalizeProfile({ link: { udpMax: 4097 } }).link.udpMax, 64);
+assert.equal(normalizeProfile({ link: { udpMax: 16 } }).link.udpMax, 16);
 assert.ok(estimateTokenBits(mintHandshakeToken()) >= 128);
 const weakJoin = normalizeProfile({
   role: "gate",
@@ -193,3 +209,20 @@ assert.equal(again.tun.oooMaxBytes, 100);
 assert.equal(again.tun.oooMaxSegs, 2);
 assert.equal(normalizeProfile({ frame: { dte: "dfa-v4", dteCheck: false } }).frame.dte, "dfa-v4");
 assert.equal(normalizeProfile({ frame: { dte: "rans-v3" } }).frame.dteCheck, true);
+
+assert.equal(defaultProfile().windows.method, "portproxy");
+assert.equal(normalizeProfile({ windows: { method: "wintun", gateway: "10.7.0.2" } }).windows.method, "wintun");
+assert.equal(normalizeProfile({ windows: { method: "wintun", gateway: "10.7.0.2" } }).windows.gateway, "10.7.0.2");
+assert.equal(normalizeProfile({ windows: { method: "socks" } }).windows.method, "invalid");
+assert.equal(profileIssues(normalizeProfile({ role: "edge", windows: { method: "socks" } })).some((item) => item.includes("拒绝回退到 portproxy")), true);
+assert.equal(profileIssues(normalizeProfile({ role: "edge", windows: { method: "wintun" } })).some((item) => item.includes("IP 包不是 PID")), true);
+
+assert.equal(defaultProfile().windows.allowNative, false);
+assert.equal(defaultProfile().windows.allowCreateAdapter, false);
+assert.equal(defaultProfile().windows.allowRouteApply, false);
+assert.equal(defaultProfile().windows.requireAuthenticode, true);
+assert.equal(normalizeProfile({ windows: { method: "wintun", allowNative: "yes" } }).windows.allowNative, false);
+assert.equal(normalizeProfile({ windows: { method: "wintun", allowNative: true, allowCreateAdapter: true, allowRouteApply: true } }).windows.allowNative, true);
+assert.equal(normalizeProfile({ windows: { method: "wintun", allowNative: true, allowCreateAdapter: true, allowRouteApply: true } }).windows.allowCreateAdapter, true);
+assert.equal(normalizeProfile({ windows: { method: "wintun", allowNative: true, allowCreateAdapter: true, allowRouteApply: true } }).windows.allowRouteApply, true);
+assert.equal(normalizeProfile({ windows: { method: "portproxy", allowNative: true } }).windows.method, "portproxy");

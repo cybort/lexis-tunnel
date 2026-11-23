@@ -1,4 +1,6 @@
 import { clampKdf, clampVaultKdf, DEFAULT_KDF, type ArgonParams } from "./kdf";
+import { cidrContains, isIp } from "./ip";
+export { cidrContains } from "./ip";
 import { vaultFromStored, vaultToStored } from "./honey";
 import type { StoredProgram, StoredVault } from "./types";
 
@@ -105,10 +107,10 @@ export type LexisProfile = {
   statusToken: string;
   heartbeatSec: number;
   linux: { method: "tproxy" | "redirect" | "tun"; mark: number; table: number; dnsRedirect: boolean; dnsPort: number; ipv6: "block" | "off" };
-  windows: { method: "windivert" | "portproxy"; gateway: string };
-  android: { method: "vpn"; mtu: number; address: string; dns: string };
+  windows: { method: "windivert" | "portproxy" | "wintun" | "invalid"; gateway: string; allowNative: boolean; allowCreateAdapter: boolean; allowRouteApply: boolean; requireAuthenticode: boolean };
+  android: { method: "vpn"; mtu: number; address: string; dns: string; capture: "all" | "allow" | "disallow"; capturePackages: string[]; packages: { name: string; action: "direct" | "bypass" | "reject" | "proxy" }[]; agentInVpnProcess: boolean; agentPackage: string };
   /** Userspace TCP on the virtual NIC. Omitted mss means announce mtu-40. */
-  tun: { mtu: number; mss: number | null; oooMaxBytes: number; oooMaxSegs: number; oooTotalBytes: number };
+  tun: { mtu: number; mss: number | null; oooMaxBytes: number; oooMaxSegs: number; oooTotalBytes: number; ip6ExtMaxHeaders: number; ip6ExtMaxBytes: number; ip6FragMaxDatagrams: number; ip6FragTotalBytes: number; ip6FragTimeoutMs: number; icmp6RatePerSec: number };
   kdf: ArgonParams;
   honey: boolean;
   /** Cover coefficients. Keys used to compile it are not stored. */
@@ -139,6 +141,10 @@ export type LexisProfile = {
     /** SOCKS UDP ASSOCIATE control connection only. Legal UDP activity renews it. */
     udpAssociateIdleMs: number;
     udpMax: number;
+    udpOpenQueuePackets: number;
+    udpOpenQueueBytes: number;
+    udpQueueTtlMs: number;
+    udpRebuildWaitMs: number;
     maxHalfOpen: number;
     /** per network prefix since 3.0.1 (IPv4 /halfOpenPrefixV4, IPv6 /halfOpenPrefixV6) */
     maxHalfOpenPerIp: number;
@@ -241,9 +247,9 @@ export function defaultProfile(): LexisProfile {
     statusToken: "",
     heartbeatSec: 15,
     linux: { method: "redirect", mark: 255, table: 100, dnsRedirect: true, dnsPort: 0, ipv6: "block" },
-    windows: { method: "portproxy", gateway: "10.7.0.1" },
-    android: { method: "vpn", mtu: 1500, address: "10.7.0.2/32", dns: "1.1.1.1" },
-    tun: { mtu: 1500, mss: null, oooMaxBytes: 65535, oooMaxSegs: 64, oooTotalBytes: 8 << 20 },
+    windows: { method: "portproxy", gateway: "10.7.0.1", allowNative: false, allowCreateAdapter: false, allowRouteApply: false, requireAuthenticode: true },
+    android: { method: "vpn", mtu: 1500, address: "10.7.0.2/32", dns: "1.1.1.1", capture: "disallow", capturePackages: ["com.termux"], packages: [], agentInVpnProcess: false, agentPackage: "com.termux" },
+    tun: { mtu: 1500, mss: null, oooMaxBytes: 65535, oooMaxSegs: 64, oooTotalBytes: 8 << 20, ip6ExtMaxHeaders: 8, ip6ExtMaxBytes: 512, ip6FragMaxDatagrams: 32, ip6FragTotalBytes: 1048576, ip6FragTimeoutMs: 5000, icmp6RatePerSec: 50 },
     kdf: { ...DEFAULT_KDF },
     honey: false,
     honeyProgram: null,
@@ -262,6 +268,10 @@ export function defaultProfile(): LexisProfile {
       udpIdleMs: 60000,
       udpAssociateIdleMs: 120000,
       udpMax: 64,
+      udpOpenQueuePackets: 32,
+      udpOpenQueueBytes: 65536,
+      udpQueueTtlMs: 1000,
+      udpRebuildWaitMs: 3000,
       maxHalfOpen: 512,
       maxHalfOpenPerIp: 8,
       halfOpenPrefixV4: 24,
@@ -296,6 +306,27 @@ function newId(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function windowsOf(base: LexisProfile["windows"], raw?: Partial<LexisProfile["windows"]> | null): LexisProfile["windows"] {
+  // Omitted method keeps the default (portproxy). An explicit unknown value must not
+  // silently fall back to portproxy: that would disguise a failed choice as the baseline.
+  let method: LexisProfile["windows"]["method"] = base.method;
+  if (raw && Object.prototype.hasOwnProperty.call(raw, "method") && raw.method != null && String(raw.method).trim() !== "") {
+    if (raw.method === "windivert" || raw.method === "portproxy" || raw.method === "wintun") method = raw.method;
+    else method = "invalid";
+  }
+  const gateway = typeof raw?.gateway === "string" && raw.gateway.trim() ? raw.gateway.trim() : base.gateway;
+  return {
+    ...base,
+    ...(raw ?? {}),
+    method,
+    gateway,
+    allowNative: raw?.allowNative === true,
+    allowCreateAdapter: raw?.allowCreateAdapter === true,
+    allowRouteApply: raw?.allowRouteApply === true,
+    requireAuthenticode: raw?.requireAuthenticode !== false,
+  };
+}
+
 function linuxOf(base: LexisProfile["linux"], raw?: Partial<LexisProfile["linux"]> | null): LexisProfile["linux"] {
   const method = raw?.method === "tproxy" || raw?.method === "tun" || raw?.method === "redirect" ? raw.method : base.method;
   return {
@@ -326,6 +357,12 @@ function tunOf(base: LexisProfile["tun"], raw?: Partial<LexisProfile["tun"]> | n
     oooMaxBytes: clampNum(raw?.oooMaxBytes, 0, 65535, base.oooMaxBytes),
     oooMaxSegs: clampNum(raw?.oooMaxSegs, 0, 4096, base.oooMaxSegs),
     oooTotalBytes: clampNum(raw?.oooTotalBytes, 0, 1 << 30, base.oooTotalBytes),
+    ip6ExtMaxHeaders: clampNum(raw?.ip6ExtMaxHeaders, 0, 8, base.ip6ExtMaxHeaders),
+    ip6ExtMaxBytes: clampNum(raw?.ip6ExtMaxBytes, 0, 512, base.ip6ExtMaxBytes),
+    ip6FragMaxDatagrams: clampNum(raw?.ip6FragMaxDatagrams, 1, 32, base.ip6FragMaxDatagrams),
+    ip6FragTotalBytes: clampNum(raw?.ip6FragTotalBytes, 1, 1048576, base.ip6FragTotalBytes),
+    ip6FragTimeoutMs: clampNum(raw?.ip6FragTimeoutMs, 1, 5000, base.ip6FragTimeoutMs),
+    icmp6RatePerSec: clampNum(raw?.icmp6RatePerSec, 1, 50, base.icmp6RatePerSec),
   };
 }
 
@@ -346,7 +383,7 @@ export function normalizeProfile(input: unknown): LexisProfile {
     rules: Array.isArray(raw.rules) ? raw.rules.map(normalizeRule) : base.rules,
     linux: linuxOf(base.linux, raw.linux),
     tun: tunOf(base.tun, raw.tun),
-    windows: { ...base.windows, ...(raw.windows ?? {}) },
+    windows: windowsOf(base.windows, raw.windows),
     android: { ...base.android, ...(raw.android ?? {}) },
     heartbeatSec: clampNum(raw.heartbeatSec, 5, 120, base.heartbeatSec),
     statusHost: typeof raw.statusHost === "string" && raw.statusHost.trim() ? raw.statusHost.trim() : base.statusHost,
@@ -373,6 +410,10 @@ export function normalizeProfile(input: unknown): LexisProfile {
       udpIdleMs: clampNum(raw.link?.udpIdleMs, 1000, 600000, base.link.udpIdleMs),
       udpAssociateIdleMs: clampNum(raw.link?.udpAssociateIdleMs, 1000, 600000, base.link.udpAssociateIdleMs),
       udpMax: clampNum(raw.link?.udpMax, 4, 4096, base.link.udpMax),
+      udpOpenQueuePackets: clampNum(raw.link?.udpOpenQueuePackets, 1, 1024, base.link.udpOpenQueuePackets),
+      udpOpenQueueBytes: clampNum(raw.link?.udpOpenQueueBytes, 1, 1048576, base.link.udpOpenQueueBytes),
+      udpQueueTtlMs: clampNum(raw.link?.udpQueueTtlMs, 1, 60000, base.link.udpQueueTtlMs),
+      udpRebuildWaitMs: clampNum(raw.link?.udpRebuildWaitMs, 100, 60000, base.link.udpRebuildWaitMs),
       maxHalfOpen: clampNum(raw.link?.maxHalfOpen, 1, 10000, base.link.maxHalfOpen),
       maxHalfOpenPerIp: clampNum(raw.link?.maxHalfOpenPerIp, 1, 1024, base.link.maxHalfOpenPerIp),
       halfOpenPrefixV4: clampNum(raw.link?.halfOpenPrefixV4, 0, 32, base.link.halfOpenPrefixV4),
@@ -498,7 +539,7 @@ function isAction(value: unknown): value is RuleAction {
 
 function clampNum(value: unknown, min: number, max: number, fallback: number): number {
   const n = typeof value === "number" ? value : Number(value);
-  if (!Number.isInteger(n) || n < min || n > max) return fallback;
+  if (!Number.isSafeInteger(n) || n < min || n > max) return fallback;
   return n;
 }
 
@@ -629,22 +670,6 @@ function ruleMatches(
   }
 }
 
-function isIp(value: string): boolean {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(value);
-}
-
-export function cidrContains(cidr: string, ip: string): boolean {
-  const [base, bitsRaw] = cidr.split("/");
-  if (!isIp(base) || !isIp(ip)) return false;
-  const bits = bitsRaw === undefined ? 32 : Number(bitsRaw);
-  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
-  const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
-  return (ip4(base) & mask) === (ip4(ip) & mask);
-}
-
-function ip4(ip: string): number {
-  return ip.split(".").reduce((acc, part) => ((acc << 8) | Number(part)) >>> 0, 0);
-}
 
 export function importClashRules(text: string): RouteRule[] {
   const rules: RouteRule[] = [];
@@ -756,9 +781,10 @@ export function estimateTokenBits(token: string): number {
   return Math.floor(token.length * Math.log2(alphabet));
 }
 
-/** 16 random bytes, base64url. Matches `lexis-agent --gen-token`. */
+/** 32 CSPRNG bytes, unpadded base64url (43 chars). Matches `lexis-agent --gen-token`.
+ * The existing 128 charset heuristic is a separate gate, not a proof of source entropy. */
 export function mintHandshakeToken(): string {
-  const raw = crypto.getRandomValues(new Uint8Array(16));
+  const raw = crypto.getRandomValues(new Uint8Array(32));
   let s = "";
   for (const b of raw) s += String.fromCharCode(b);
   return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/g, "");
@@ -768,6 +794,12 @@ export function profileIssues(profile: LexisProfile): string[] {
   const issues: string[] = [];
   if (profile.role !== "edge" && profile.role !== "gate") {
     issues.push("常驻进程不接受缺省角色。写成 edge 或 gate");
+  }
+  if (profile.windows.method === "invalid") {
+    issues.push("windows.method 无法识别，已拒绝回退到 portproxy，以免把未支持的入口伪装成固定端口基线。请写成 wintun、portproxy 或 windivert");
+  }
+  if (profile.windows.method === "wintun") {
+    issues.push("Wintun 系统接管：IP 包不是 PID。CreateAdapter 与路由执行器已接线但默认关闭；缺官方 pin、路径或发行者固定名时拒绝就绪，不会假装已经全局接管。进程归属不靠包里声称的 PID 放行。这台机器没有跑过 Windows 属主表查询。");
   }
   if (profile.link.maxConns < profile.link.maxHalfOpen) {
     issues.push(
@@ -804,7 +836,7 @@ export function profileIssues(profile: LexisProfile): string[] {
     issues.push("常驻转发要有本机身份。在节点页把一把密钥写成常驻身份");
   }
   if (joined && estimateTokenBits(profile.link.token.trim()) < 128) {
-    issues.push("常驻握手口令熵不足（需要至少 128 bit）。用「生成 128 bit 口令」，两端写成同一个。不要用手写短口令");
+    issues.push("常驻握手口令熵不足（需要至少 128 bit）。用「生成随机口令」，两端写成同一个。不要用手写短口令");
   }
   if (!profile.outer.tlsVerify) issues.push("没有校验证书。正式部署请换成自己的证书并打开校验");
   if (profile.inbounds.some((item) => item.protocol === "tunnel") && profile.peers.length === 0) {

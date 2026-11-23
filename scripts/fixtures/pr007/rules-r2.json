@@ -1,0 +1,146 @@
+[
+  {
+    "path": "role",
+    "raw": "required edge|gate",
+    "agent": "requireRole throws otherwise",
+    "profile": "normalize typo/missing → \"\"; profileIssues INVALID",
+    "severity": "INVALID",
+    "diff": "aligned: missing is INVALID (not UI defaultProfile edge)"
+  },
+  {
+    "path": "mode",
+    "raw": "omit → fixed-port; typo INVALID",
+    "agent": "!== system-forward treated as fixed-port",
+    "profile": "normalize typo/missing → fixed-port",
+    "severity": "omit OK / typo INVALID",
+    "diff": "preflight does not silently accept typo (stricter than normalize/agent)"
+  },
+  {
+    "path": "link.udpMax",
+    "raw": "omit → 64; explicit out of 4–4096 or non-safe-int INVALID",
+    "agent": "clampUdpLimit fallback 64",
+    "profile": "clamp 4–4096 fallback 64",
+    "severity": "omit default / explicit INVALID",
+    "diff": "preflight refuses explicit OOR; agent/profile clamp"
+  },
+  {
+    "path": "link.firstByteMs",
+    "raw": "omit → 2000; explicit outside 0–60000 INVALID",
+    "agent": "integer >= 0, no documented max, else 2000",
+    "profile": "clamp 0–60000 fallback 2000",
+    "severity": "explicit OOR INVALID",
+    "diff": "agent may accept >60000; preflight/profile do not. fixture-locked"
+  },
+  {
+    "path": "link.maxHandshakes",
+    "raw": "omit → 2; explicit outside 1–8 INVALID",
+    "agent": "integer >= 1, no max 8, else 2",
+    "profile": "clamp 1–8 fallback 2",
+    "severity": "explicit OOR INVALID",
+    "diff": "agent may accept >8; preflight/profile do not"
+  },
+  {
+    "path": "inbounds[].protocol",
+    "raw": "must be known enum",
+    "agent": "uses given protocol string in serve paths",
+    "profile": "unknown → socks",
+    "severity": "typo INVALID",
+    "diff": "preflight stricter than normalizeInbound"
+  },
+  {
+    "path": "linux.method",
+    "raw": "omit → redirect; typo INVALID",
+    "agent": "non tproxy/tun treated as redirect in refuse path",
+    "profile": "unknown → base redirect",
+    "severity": "typo INVALID",
+    "diff": "preflight stricter than linuxOf"
+  },
+  {
+    "path": "windows.method",
+    "raw": "omit → portproxy; typo INVALID",
+    "agent": "windowsMethodForwardKind refuse",
+    "profile": "explicit unknown → invalid + profileIssues",
+    "severity": "INVALID",
+    "diff": "aligned"
+  },
+  {
+    "path": "rules[].type",
+    "raw": "must be RULE_TYPES",
+    "agent": "decide uses type",
+    "profile": "unknown → DOMAIN-SUFFIX",
+    "severity": "typo INVALID",
+    "diff": "preflight stricter than normalizeRule"
+  },
+  {
+    "path": "frame.dte",
+    "raw": "omit → bb-k-v4s; typo INVALID",
+    "agent": "passed through setFrameOptions",
+    "profile": "unknown throws at normalize",
+    "severity": "typo INVALID",
+    "diff": "aligned with profile throw; agent may not throw at loadConfig"
+  },
+  {
+    "path": "peer.endpoint",
+    "raw": "ipv4|[v6]:port|hostname:port, port 1–65535, no DNS",
+    "agent": "uses string",
+    "profile": "profileIssues /^.+:\\d+$/ (looser, ambiguous v6)",
+    "severity": "INVALID if not explicit grammar",
+    "diff": "preflight may reject strings profileIssues accepts"
+  },
+  {
+    "path": "peer.publicRawB64",
+    "raw": "strict base64, 32 bytes",
+    "agent": "used as handshake key",
+    "profile": "profileIssues only length < 16",
+    "severity": "INVALID if bad format",
+    "diff": "preflight stricter than length-only"
+  },
+  {
+    "path": "identity (required)",
+    "raw": "gate/joined/peerEndpoint require identity consistency; public format is not a substitute; no unlock",
+    "agent": "unlockIdentity on main only",
+    "profile": "profileIssues if !identity",
+    "severity": "missing+no seal INVALID; required match unverified or seal-only UNKNOWN 3",
+    "diff": "preflight does not unlock; required consistency stays UNKNOWN 3 even when public format is OK; does not grant static 0"
+  },
+  {
+    "path": "link.token",
+    "raw": "joined requires >=128 bit heuristic, never printed",
+    "agent": "requireToken on main",
+    "profile": "profileIssues",
+    "severity": "INVALID if weak/missing when joined",
+    "diff": "aligned heuristic; not used on --check"
+  },
+  {
+    "path": "statusHost/statusToken",
+    "raw": "non-loopback requires token present (value redacted)",
+    "agent": "metricsAllowed",
+    "profile": "profileIssues",
+    "severity": "INVALID",
+    "diff": "aligned"
+  },
+  {
+    "path": "profileIssues WARN set",
+    "raw": "wintun note, maxConns<maxHalfOpen, tlsVerify false, reverse non-loopback rebound",
+    "agent": "logs hints / rebinds",
+    "profile": "same strings in one list",
+    "severity": "WARN",
+    "diff": "preflight does not treat those strings as INVALID"
+  },
+  {
+    "path": "tun.ip6Frag* / icmp6RatePerSec",
+    "raw": "S4 keys; omit uses documented defaults",
+    "agent": "tunOf clamps 1–32 / 1–1048576 / 1–5000 / 1–50",
+    "profile": "same clamps",
+    "severity": "omit OK / explicit OOR INVALID",
+    "diff": "aligned bounds"
+  },
+  {
+    "path": "unknown keys",
+    "raw": "WARN UNVALIDATED, no typo-guess",
+    "agent": "ignored",
+    "profile": "spread/ignored",
+    "severity": "WARN",
+    "diff": "aligned: not hard errors"
+  }
+]

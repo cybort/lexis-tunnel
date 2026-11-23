@@ -1,20 +1,20 @@
 {
-  "version": "4.1.0",
+  "version": "4.1.1",
   "files": {
     "linux": {
       "file": "lexis-linux.zip",
-      "bytes": 648663,
-      "sha256": "a7f547725abaad685f7ca00b66328455e1b43d12715037a36c88a7e14b7f5151"
+      "bytes": 734720,
+      "sha256": "a670f4e606e0a9fb8db5f4ec2cf6e21305e413e38036d3faad1c62bb6352a17d"
     },
     "windows": {
       "file": "lexis-windows.zip",
-      "bytes": 634808,
-      "sha256": "d1dd5f35ec5bcdb07dee4d13763982327db1e705a5fea95023616be07d21e7a8"
+      "bytes": 759792,
+      "sha256": "824e265a39c3d4d1d04637c805322ec91ef1dfd3009323b170097c35bf738baf"
     },
     "android": {
       "file": "lexis-android.zip",
-      "bytes": 634070,
-      "sha256": "b98a3fe69b3cf27254724453c586ba8dd4b0e665df8b48b6ed819ccefc9f9b54"
+      "bytes": 722136,
+      "sha256": "2ac8082cad391a99e6d4b7f828f5791f32b6cd14729d6e9be56610adc7e7ed06"
     }
   }
 }

@@ -1,0 +1,31 @@
+{
+  "version": "0.14.1",
+  "officialSite": "https://www.wintun.net/",
+  "url": "https://www.wintun.net/builds/wintun-0.14.1.zip",
+  "sourceGit": "https://git.zx2c4.com/wintun",
+  "sourceLicense": "GPL-2.0",
+  "headerSpdx": "GPL-2.0 OR MIT",
+  "redistributableLicense": "Prebuilt Binaries License (official zip from wintun.net; Permitted API is official wintun.h only)",
+  "verification": {
+    "when": "2026-11-15 17:16:00 CST",
+    "zone": "Asia/Shanghai",
+    "pageUrl": "https://www.wintun.net/",
+    "pagePublishedLine": "SHA2-256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51",
+    "downloadedZipSha256": "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51",
+    "match": true,
+    "method": "curl official URL; sha256sum of bytes; compare to hash published in the same site HTML",
+    "dllsNotLoaded": true,
+    "dllsNotInstalled": true,
+    "dllsNotVendoredInTree": true
+  },
+  "zipSha256": "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51",
+  "files": {
+    "include/wintun.h": "510a5984fbf73efd21a61ada60edfe05e1a38a77c8c47f6d62e0ab1cdbdd460f",
+    "LICENSE.txt": "183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2",
+    "README.md": "558d828fe4b2d64cc33ab79deaeea883516852af85facbb4e5af5f7672504163",
+    "bin/amd64/wintun.dll": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+    "bin/arm64/wintun.dll": "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80",
+    "bin/arm/wintun.dll": "daad267411ecdc70a0535e274d2c3e9da3d0084bdac7662cb8424dd4a031b4d9",
+    "bin/x86/wintun.dll": "d694fa46ab4cfebcb2632d094c7aa97278eef2f8052438621766d863ae98a931"
+  }
+}

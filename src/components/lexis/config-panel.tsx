@@ -338,7 +338,7 @@ export function ConfigPanel() {
       <section className="rounded-md border border-line bg-panel p-4">
         <h2 className="text-base font-medium">链路</h2>
         <p className="mt-2 text-sm text-mist">
-          控制台和安装包都是 4.1.0，默认 bb-k-v4s。和 4.0 的 bb-k-v4 不互通，混用在问候阶段就失败关闭，关掉检查也没用。和 3.0.x 默认也不互通。握手是 X25519，问候用临时密钥和闸门长期公钥的共享秘密加密。默认把词编码绑进密钥确认，两端必须相同。TCP、TLS、WebSocket 只负责协议和头，用来过 CDN。路径默认 /lexis。CDN 若自己终结 TLS，源站可以听 WebSocket。
+          控制台和安装包都是 4.1.1，默认 bb-k-v4s。和 4.0 的 bb-k-v4 不互通，混用在问候阶段就失败关闭，关掉检查也没用。和 3.0.x 默认也不互通。握手是 X25519，问候用临时密钥和闸门长期公钥的共享秘密加密。默认把词编码绑进密钥确认，两端必须相同。TCP、TLS、WebSocket 只负责协议和头，用来过 CDN。路径默认 /lexis。CDN 若自己终结 TLS，源站可以听 WebSocket。
         </p>
         <p className="mt-2 text-sm text-mist">
           一条会话上可以开多路。打开写成 tcp 主机 端口、udp 主机 端口、relay 节点 再接后面的命令，或 expose 服务名。中继和出口都要逐个节点打开。暴露不能经中继绕过去。跳数到 4 就停。慢的那一路只堵住自己。SOCKS 的用户名和密码留空就是不认证，HTTP 代理共用这一对。
@@ -364,7 +364,7 @@ export function ConfigPanel() {
             <p className="text-sm text-mist">口令</p>
             <div className="mt-2">
               <Btn kind="ghost" onClick={() => patch({ link: { ...profile.link, token: mintHandshakeToken() } })}>
-                生成 128 bit 口令
+                生成随机口令
               </Btn>
             </div>
           </div>
@@ -486,7 +486,7 @@ export function ConfigPanel() {
           </Field>
         </div>
         <p className="mt-2 text-sm text-mist">
-          UDP 关联空闲只作用于 SOCKS UDP ASSOCIATE 的控制连接：合法 UDP 活动续命，无活动按本值回收。它不改变其它连接的空闲超时。握手口令在 Argon2 之前参与问候。估约 {estimateTokenBits(profile.link.token.trim())} bit，需要至少 128。两端写成同一个。手写短口令会被常驻进程拒绝。半开按网段计，IPv4 默认 /24，IPv6 默认 /64，写成 32 和 128 就回到按单个地址。校验失败会马上让出名额，连接仍等到握手超时再关，外面看不出差别。一个字节都没有的连接，到首字节超时也会让出名额，晚到的字节不再处理。静默连接超过上限才会马上关掉，这是外面能看出来的。半开中的连接也占连接上限，所以连接上限要大于半开上限。新配置默认 1024 和 512。旧配置里写死 128 的，要自己改大。校验关掉时，外层 TLS 认不出对端，正式部署请换自己的证书。
+          UDP 关联空闲只作用于 SOCKS UDP ASSOCIATE 的控制连接：合法 UDP 活动续命，无活动按本值回收。它不改变其它连接的空闲超时。三入口共用 udpMax（默认 64）路预算，容量竞争时按合法活动 LRU 淘汰，可能关掉仍有活动的流，不承诺旧 SOCKS/tproxy 无帽行为。每路未写出队列最多 32 包、64KiB、1 秒 TTL；这 4MiB 只是活槽排队上限，不是进程总内存。不给 tproxy 另设 120 秒空闲。握手口令在 Argon2 之前参与问候。估约 {estimateTokenBits(profile.link.token.trim())} bit，需要至少 128。两端写成同一个。手写短口令会被常驻进程拒绝。半开按网段计，IPv4 默认 /24，IPv6 默认 /64，写成 32 和 128 就回到按单个地址。校验失败会马上让出名额，连接仍等到握手超时再关，外面看不出差别。一个字节都没有的连接，到首字节超时也会让出名额，晚到的字节不再处理。静默连接超过上限才会马上关掉，这是外面能看出来的。半开中的连接也占连接上限，所以连接上限要大于半开上限。新配置默认 1024 和 512。旧配置里写死 128 的，要自己改大。校验关掉时，外层 TLS 认不出对端，正式部署请换自己的证书。
         </p>
         <div className="mt-4 rounded-sm bg-panel-2 p-3">
           <p className="text-sm text-mist">本机身份</p>
@@ -885,16 +885,41 @@ export function ConfigPanel() {
             </select>
             <input className={control} aria-label="本机 DNS 端口（0 为自动）" inputMode="numeric" value={profile.linux.dnsPort} onChange={(e) => patch({ linux: { ...profile.linux, dnsPort: Number(e.target.value) } })} />
           </Platform>
-          <Platform title="Windows" body="portproxy 只绑回环。WinDivert 只有源码，驱动不在包里，选了也不会改系统流量。">
-            <select className={control} value={profile.windows.method} onChange={(e) => patch({ windows: { ...profile.windows, method: e.target.value as LexisProfile["windows"]["method"] } })}>
+          <Platform title="Windows" body="portproxy 只绑回环，是固定端口基线。认不出的方法不会退回 portproxy。WinDivert 只有源码，驱动不在包里，选了也不会改系统流量。Wintun 是全局接管的设计路径：包里没有官方 wintun.dll，也不在这台机器上装驱动或执行接管。三个开关默认关。缺官方校验、路径或发行者固定名时拒绝就绪。IP 包不是 PID。">
+            <select className={control} aria-label="Windows 接管方式" value={profile.windows.method} onChange={(e) => patch({ windows: { ...profile.windows, method: e.target.value as LexisProfile["windows"]["method"] } })}>
+              {profile.windows.method === "invalid" ? <option value="invalid">无法识别，不会退回 portproxy</option> : null}
               <option value="portproxy">portproxy</option>
               <option value="windivert">WinDivert</option>
+              <option value="wintun">Wintun（默认不接管）</option>
             </select>
             <input className={control} aria-label="网关" value={profile.windows.gateway} onChange={(e) => patch({ windows: { ...profile.windows, gateway: e.target.value } })} />
           </Platform>
-          <Platform title="Android" body="写出会话和本机包通道。VpnService 只有源码，Termux 不能弹出系统 VPN。">
+          <Platform title="Android" body="默认不把外部常驻进程收进 VPN。排除 com.termux 只是捕获名单，不是 protect()。capture=all 且进程在外面时会拒绝，不会悄悄把它排除。VpnService 是未签名测试源码，Termux 不能弹出系统同意，这台机器没有装过。">
+            <select
+              className={control}
+              aria-label="Android 捕获"
+              value={profile.android.capture}
+              onChange={(e) => patch({ android: { ...profile.android, capture: e.target.value as LexisProfile["android"]["capture"] } })}
+            >
+              <option value="disallow">排除名单（默认，含 com.termux）</option>
+              <option value="allow">只捕获列出的包</option>
+              <option value="all">全部应用（外部常驻进程会被拒绝）</option>
+            </select>
             <input className={control} aria-label="VPN 地址" value={profile.android.address} onChange={(e) => patch({ android: { ...profile.android, address: e.target.value } })} />
             <input className={control} aria-label="DNS" value={profile.android.dns} onChange={(e) => patch({ android: { ...profile.android, dns: e.target.value } })} />
+            <input
+              className={control}
+              aria-label="捕获包名"
+              value={profile.android.capturePackages.join(", ")}
+              onChange={(e) =>
+                patch({
+                  android: {
+                    ...profile.android,
+                    capturePackages: e.target.value.split(/[\s,]+/).map((item) => item.trim()).filter(Boolean),
+                  },
+                })
+              }
+            />
           </Platform>
         </div>
       </section>
@@ -902,7 +927,7 @@ export function ConfigPanel() {
       <section className="rounded-md border border-line bg-panel p-4">
         <h2 className="text-base font-medium">虚拟网卡的用户态 TCP</h2>
         <p className="mt-2 text-sm text-mist">
-          只在虚拟网卡的用户态 TCP 上生效，不会改系统网卡的 MTU。没有在这台机器上证明已经接住流量。Windows 的 WinDivert 和 Android 的系统 VPN 仍只是源码。Android 如果没写 tun.mtu，运行时可以退回 android.mtu；这里写出的 tun.mtu 优先。
+          只在虚拟网卡的用户态 TCP 上生效，不会改系统网卡的 MTU。没有在这台机器上证明已经接住流量。虚拟网卡仍只认 IPv4，IPv6 包会丢掉。Windows 的 Wintun 默认不加载，WinDivert 和 Android 的系统 VPN 都还不是已安装、已验证的产品。Android 如果没写 tun.mtu，运行时可以退回 android.mtu；这里写出的 tun.mtu 优先。
         </p>
         <p className="mt-2 text-sm text-mist">
           MTU 默认 1500，范围 576–65535，是宣告段长的基准（默认 MTU−40，1500 时为 1460）。宣告段长留空或 0 存成空，按这个基准；填写则用 88–65495 覆盖。实际发送取本地值和对端通告的较小者，对端没写时按 536。不要默认填 1200。

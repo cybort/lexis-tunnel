@@ -1,0 +1,25 @@
+{
+  "kind": "read_only_extract_of_existing_authorized_pcap",
+  "not_s0_rerun": true,
+  "not_synthesized_oracle": true,
+  "source_path": "/workspace/lexis-test/fixes-v18/next-4.x/ipv6-linux/P/verify/run1/v2-base-tun-D.pcap",
+  "source_sha256": "4d14d94787332f569922702ccc2ed66f427593375ecc5590ff0ba6aac6d7a8fa",
+  "source_label": "P verify run1 v2-base-tun-D.pcap (existing kernel capture, reused read-only)",
+  "extracted_cst": "2026-11-15T20:27:03.128795+08:00",
+  "count": 1200,
+  "available_unique_in_source": {
+    "tcp": 10010,
+    "udp": 1966,
+    "icmp6": 5,
+    "ext": 3,
+    "other": 0
+  },
+  "selected_kinds": {
+    "ext": 3,
+    "icmp6": 5,
+    "udp": 400,
+    "tcp": 792
+  },
+  "bundle_sha256": "cf77358e00d2fe9022f3811cf70930c5fd0a200313e8cdf8a11d38c0a19fe6f8",
+  "format": "S3K1 + uint32be count + repeated (uint16be len + datagram)"
+}

@@ -170,8 +170,9 @@ async function stop(agent, ...sockets) {
 test("closeAll clears the streams map", () => {
   const body = agentSrc.slice(agentSrc.indexOf("function startUdpAssociate"));
   const closeAll = body.slice(body.indexOf("const closeAll"), body.indexOf("udp.on(\"error\""));
-  assert.match(closeAll, /streams\.clear\(\)/);
-  assert.match(closeAll, /directs\.clear\(\)/);
+  assert.match(closeAll, /closeOwned\(/);
+  assert.doesNotMatch(closeAll, /streams\.clear\(\)/);
+  assert.doesNotMatch(closeAll, /directs\.clear\(\)/);
   assert.match(agentSrc, /udpAssociateIdleMs/);
   assert.doesNotMatch(agentSrc.slice(0, agentSrc.indexOf("function startUdpAssociate")), /udpAssociateIdleMs:\s*link\.idleMs/);
 });

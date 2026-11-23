@@ -1,5 +1,12 @@
 /** Userspace IPv4 TCP/UDP for a TUN device. The kernel is not required to test a packet. */
 
+import { parseIpv6 } from "./lexis-ip.mjs";
+import { ipv6FlowKey, tcpMssFromMtu } from "./lexis-ip6.mjs";
+export { parseIpv6 as parseIpv6Packet, buildTcpPacket6, buildUdpPacket6, serializeIpv6, tcpMssFromMtu, PROXY_TUN_MTU_MIN, IP6_EXT_MAX_HEADERS, IP6_EXT_MAX_BYTES, IP6_FRAG_MAX_DATAGRAMS, IP6_FRAG_TOTAL_BYTES, IP6_FRAG_TIMEOUT_MS, ICMP6_RATE_PER_SEC, createIpv6Reassembler, fragmentUdp6, parseIpv6Fragment, buildIcmp6DestUnreach, buildIcmp6ParamProblem, createIcmp6RateLimiter, icmp6SilentDropKind, ip6FragLimits } from "./lexis-ip6.mjs";
+import { acceptUdpDatagram, datagramFlowHandle, makeFlowKey, canonicalTuple, nextUdpOwner } from "./lexis-udp-flow.mjs";
+import { formatIpv6, ipv6InCidr, pool96Of, tunAddressOf, unmappedFakeDisposition } from "./lexis-dns6.mjs";
+export { generateIpv6Pool48, ipv6PoolConflict, ensureIpv6Pool, ipv6FakeIpEnabled, FAKEIP6_POOL_CONFLICT, FAKEIP6_UNMAPPED } from "./lexis-dns6.mjs";
+
 const SYN = 0x02;
 const FIN = 0x01;
 const RST = 0x04;
@@ -161,12 +168,16 @@ function seqBefore(left, right) {
   return ((left - right) | 0) < 0;
 }
 
-/** 198.18.0.0/15. The address is only a local stand-in for a name. */
-export function createFakeIp() {
+/** 198.18.0.0/15. The address is only a local stand-in for a name. Optional IPv6 ULA /96 FakeIP (S2). */
+export function createFakeIp(options = {}) {
   const base = (198 << 24) | (18 << 16);
   let cursor = 1;
   const byName = new Map();
   const byIp = new Map();
+  const byName6 = new Map();
+  const byIp6 = new Map();
+  let cursor6 = 1;
+  let pool48 = options.ipv6Pool || null;
   const toIp = (n) => `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
   const step = (n) => {
     let x = n;
@@ -174,9 +185,29 @@ export function createFakeIp() {
     if ((x & 255) === 0 || (x & 255) === 255) x += 1;
     return x;
   };
-  return {
+  const canon6 = (ip) => parseIpv6(ip);
+  const keyOf = (name) => String(name || "").trim().toLowerCase().replace(/\.$/, "");
+  const api = {
+    dnsOptions: {
+      aaaa: options.aaaa === true,
+      svcbMode: options.svcbMode === "pass" ? "pass" : "empty",
+    },
+    setIpv6Pool(prefix, opts = {}) {
+      pool48 = prefix || null;
+      if (opts.aaaa !== undefined) api.dnsOptions.aaaa = opts.aaaa === true;
+      if (opts.svcbMode !== undefined) api.dnsOptions.svcbMode = opts.svcbMode === "pass" ? "pass" : "empty";
+    },
+    prefix() {
+      return pool48;
+    },
+    tunAddress() {
+      return pool48 ? tunAddressOf(pool48) : null;
+    },
+    pool96() {
+      return pool48 ? pool96Of(pool48) : null;
+    },
     assign(name) {
-      const key = String(name || "").trim().toLowerCase().replace(/\.$/, "");
+      const key = keyOf(name);
       if (!key || key.includes(":") || /^\d{1,3}(\.\d{1,3}){3}$/.test(key)) return null;
       const hit = byName.get(key);
       if (hit) return hit;
@@ -184,16 +215,62 @@ export function createFakeIp() {
       if (cursor >= 0x8000) cursor = step(1);
       const ip = toIp((base + cursor) >>> 0);
       cursor += 1;
-      const old = byIp.get(ip);
-      if (old && byName.get(old) === ip) byName.delete(old);
+      const prev = byIp.get(ip);
+      if (prev && byName.get(prev) === ip) byName.delete(prev);
       byName.set(key, ip);
       byIp.set(ip, key);
       return ip;
     },
+    assign6(name) {
+      if (!pool48) return null;
+      const key = keyOf(name);
+      if (!key || key.includes(":") || /^\d{1,3}(\.\d{1,3}){3}$/.test(key)) return null;
+      const hit = byName6.get(key);
+      if (hit) return hit;
+      const space = pool96Of(pool48);
+      if (!space) return null;
+      if (cursor6 <= 0 || cursor6 >= 0xffffffff) cursor6 = 1;
+      const addrInt = space.int + BigInt(cursor6);
+      cursor6 += 1;
+      const expanded = addrInt.toString(16).padStart(32, "0");
+      const parts = [];
+      for (let i = 0; i < 8; i += 1) parts.push(expanded.slice(i * 4, i * 4 + 4));
+      const formatted = formatIpv6(parts.join(":"));
+      const prev = byIp6.get(parts.join(":"));
+      if (prev && byName6.get(prev) === formatted) byName6.delete(prev);
+      byName6.set(key, formatted);
+      byIp6.set(parts.join(":"), key);
+      return formatted;
+    },
     lookup(ip) {
-      return byIp.get(String(ip)) || null;
+      const text = String(ip || "");
+      const v4 = byIp.get(text);
+      if (v4) return v4;
+      const expanded = canon6(text);
+      if (expanded) return byIp6.get(expanded) || null;
+      return null;
+    },
+    inV6Pool(ip) {
+      const space = api.pool96();
+      if (!space) return false;
+      return ipv6InCidr(ip, space);
+    },
+    inPool(ip) {
+      const text = String(ip || "");
+      if (/^198\.1[89]\.\d{1,3}\.\d{1,3}$/.test(text)) return true;
+      return api.inV6Pool(text);
     },
   };
+  return api;
+}
+
+export function gateDestination(fakeIp, host) {
+  const raw = String(host || "");
+  if (!fakeIp) return { host: raw, unmapped: false };
+  const name = fakeIp.lookup(raw);
+  if (name) return { host: name, unmapped: false };
+  if (fakeIp.inV6Pool?.(raw)) return { host: "", unmapped: true, disposition: unmappedFakeDisposition(raw) };
+  return { host: raw, unmapped: false };
 }
 
 function readDnsName(buf, offset, depth = 0) {
@@ -244,8 +321,46 @@ export function buildDnsQuery(name, type = 1) {
   return Buffer.concat([header, labels, tail]);
 }
 
-/** A standard query becomes one A record in the fake pool. AAAA gets an empty answer. */
-export function answerDns(packet, fakeIp, ttl = 60) {
+function dnsTtl(ttl) {
+  return Number.isInteger(Number(ttl)) && Number(ttl) >= 0 ? Number(ttl) >>> 0 : 60;
+}
+
+function answerOpts(fakeIp, ttl, opts) {
+  const fromPool = fakeIp && fakeIp.dnsOptions ? fakeIp.dnsOptions : {};
+  if (ttl && typeof ttl === "object") return { ttl: 60, aaaa: fromPool.aaaa === true, svcbMode: fromPool.svcbMode || "empty", ...ttl };
+  return { ttl: dnsTtl(ttl), aaaa: fromPool.aaaa === true, svcbMode: fromPool.svcbMode || "empty", ...(opts || {}) };
+}
+
+function aRecord(ipv4, ttl) {
+  const answer = Buffer.alloc(16);
+  answer.writeUInt16BE(0xc00c, 0);
+  answer.writeUInt16BE(1, 2);
+  answer.writeUInt16BE(1, 4);
+  answer.writeUInt32BE(ttl, 6);
+  answer.writeUInt16BE(4, 10);
+  const parts = String(ipv4).split(".").map((part) => Number(part));
+  answer[12] = parts[0];
+  answer[13] = parts[1];
+  answer[14] = parts[2];
+  answer[15] = parts[3];
+  return answer;
+}
+
+function aaaaRecord(ipv6, ttl) {
+  const expanded = parseIpv6(ipv6);
+  if (!expanded) return null;
+  const answer = Buffer.alloc(28);
+  answer.writeUInt16BE(0xc00c, 0);
+  answer.writeUInt16BE(28, 2);
+  answer.writeUInt16BE(1, 4);
+  answer.writeUInt32BE(ttl, 6);
+  answer.writeUInt16BE(16, 10);
+  Buffer.from(expanded.replace(/:/g, ""), "hex").copy(answer, 12);
+  return answer;
+}
+
+/** A standard query becomes one A record in the fake pool. AAAA gets an empty answer unless { aaaa: true }. */
+export function answerDns(packet, fakeIp, ttl = 60, opts) {
   const buf = Buffer.from(packet);
   if (buf.length < 12 || !fakeIp) return null;
   const flags = buf.readUInt16BE(2);
@@ -262,29 +377,45 @@ export function answerDns(packet, fakeIp, ttl = 60) {
   buf.copy(header, 0, 0, 2);
   header.writeUInt16BE(0x8000 | (flags & 0x0100) | 0x0080, 2);
   header.writeUInt16BE(1, 4);
-  if (qtype === 28) {
+  const options = answerOpts(fakeIp, ttl, opts);
+  const wantAaaa = options.aaaa === true;
+  const svcb = options.svcbMode === "pass" ? "pass" : "empty";
+  // HTTPS/SVCB (65/64) in proxy FakeIP mode: empty unless svcbMode=pass (then relay).
+  if ((qtype === 64 || qtype === 65) && wantAaaa) {
+    if (svcb === "pass") return null;
     header.writeUInt16BE(0, 6);
     return Buffer.concat([header, asked]);
+  }
+  if (qtype === 28 && !wantAaaa) {
+    header.writeUInt16BE(0, 6);
+    return Buffer.concat([header, asked]);
+  }
+  if (qtype === 28 && wantAaaa) {
+    const ip6 = fakeIp.assign6 ? fakeIp.assign6(question.name) : null;
+    if (!ip6) return null;
+    const rec = aaaaRecord(ip6, options.ttl);
+    if (!rec) return null;
+    header.writeUInt16BE(1, 6);
+    return Buffer.concat([header, asked, rec]);
+  }
+  if (qtype === 255 && wantAaaa) {
+    const ip = fakeIp.assign(question.name);
+    const ip6 = fakeIp.assign6 ? fakeIp.assign6(question.name) : null;
+    if (!ip || !ip6) return null;
+    const recA = aRecord(ip, options.ttl);
+    const rec6 = aaaaRecord(ip6, options.ttl);
+    if (!rec6) return null;
+    header.writeUInt16BE(2, 6);
+    return Buffer.concat([header, asked, recA, rec6]);
   }
   if (qtype !== 1 && qtype !== 255) return null;
   const ip = fakeIp.assign(question.name);
   if (!ip) return null;
   header.writeUInt16BE(1, 6);
-  const answer = Buffer.alloc(16);
-  answer.writeUInt16BE(0xc00c, 0);
-  answer.writeUInt16BE(1, 2);
-  answer.writeUInt16BE(1, 4);
-  answer.writeUInt32BE(ttl >>> 0, 6);
-  answer.writeUInt16BE(4, 10);
-  const parts = ip.split(".").map((part) => Number(part));
-  answer[12] = parts[0];
-  answer[13] = parts[1];
-  answer[14] = parts[2];
-  answer[15] = parts[3];
-  return Buffer.concat([header, asked, answer]);
+  return Buffer.concat([header, asked, aRecord(ip, options.ttl)]);
 }
 
-export function createEngine({ dialTcp, dialUdp, emit, fakeIp = null, mtu = TUN_MTU, mss = null, oooMaxBytes = RCV_WND, oooMaxSegs = 64, oooTotalBytes = 8 << 20, log = () => undefined, udpIdleMs = 60000, udpMax = 64, timeWaitMs = 2000, finLingerMs = 60000, rtoMs = 1000, rtoMinMs = 200, rtoMaxMs = 60000, maxRetries = 7, giveUpMs = 180000, synRtoMs = 3000, dupAckThresh = 3, loopGuard = [], onLoopDrop = () => undefined, onDrop6 = () => undefined, iss = null }) {
+export function createEngine({ dialTcp, dialUdp, emit, fakeIp = null, mtu = TUN_MTU, mss = null, oooMaxBytes = RCV_WND, oooMaxSegs = 64, oooTotalBytes = 8 << 20, log = () => undefined, udpIdleMs = 60000, udpMax = 64, udpTable = null, timeWaitMs = 2000, finLingerMs = 60000, rtoMs = 1000, rtoMinMs = 200, rtoMaxMs = 60000, maxRetries = 7, giveUpMs = 180000, synRtoMs = 3000, dupAckThresh = 3, loopGuard = [], onLoopDrop = () => undefined, onDrop6 = () => undefined, iss = null }) {
   // 3.0.3 loop guard: packets addressed to our own peers (gates) must never be tunnelled;
   // they only show up here when the route to the peer fell back to the tun table.
   const guarded = new Set(loopGuard);
@@ -309,11 +440,34 @@ export function createEngine({ dialTcp, dialUdp, emit, fakeIp = null, mtu = TUN_
   // DNS flows are one-shot: short idle. Hard cap with oldest-first eviction keeps
   // UDP well below the mux stream cap even at high new-flow rates.
   const udpShort = new Set();
-  const closeUdp = (key) => {
-    const socket = udpFlows.get(key);
-    udpFlows.delete(key);
+  const udpGen = new Map();
+  const engineOwner = nextUdpOwner("tun-engine");
+  const engineEpoch = 1;
+  const forgetAux = (key, generation) => {
+    if (generation != null && udpGen.has(key) && udpGen.get(key) !== generation) return;
     udpSeen.delete(key);
     udpShort.delete(key);
+    if (generation == null || udpGen.get(key) === generation) udpGen.delete(key);
+  };
+  const capAux = () => {
+    while (udpSeen.size > udpMax) {
+      let oldest = null;
+      let at = Infinity;
+      for (const [k, seen] of udpSeen) if (seen < at) { at = seen; oldest = k; }
+      if (oldest === null) break;
+      closeUdp(oldest, { generation: udpGen.get(oldest) });
+    }
+  };
+  const closeUdp = (key, query = {}) => {
+    if (udpTable) {
+      const generation = query.generation ?? udpGen.get(key);
+      udpTable.closeKey(key, { entry: "tun", owner: engineOwner, epoch: engineEpoch, generation });
+      forgetAux(key, generation);
+      return;
+    }
+    const socket = udpFlows.get(key);
+    udpFlows.delete(key);
+    forgetAux(key);
     try {
       socket?.close();
     } catch {
@@ -322,7 +476,7 @@ export function createEngine({ dialTcp, dialUdp, emit, fakeIp = null, mtu = TUN_
   };
   const sweep = setInterval(() => {
     const now = Date.now();
-    for (const [key, seen] of udpSeen) if (now - seen > (udpShort.has(key) ? Math.min(udpIdleMs, 5000) : udpIdleMs)) closeUdp(key);
+    for (const [key, seen] of udpSeen) if (now - seen > (udpShort.has(key) ? Math.min(udpIdleMs, 5000) : udpIdleMs)) closeUdp(key, { generation: udpGen.get(key) });
   }, Math.max(1000, Math.min(2500, Math.floor(udpIdleMs / 2))));
   sweep.unref?.();
 
@@ -790,6 +944,9 @@ export function createEngine({ dialTcp, dialUdp, emit, fakeIp = null, mtu = TUN_
         progressAt: Date.now(),
       };
       tcpFlows.set(key, flow);
+      if (fakeIp?.inV6Pool?.(ip.dst) && !fakeIp.lookup(ip.dst)) {
+        return;
+      }
       const host = fakeIp?.lookup(ip.dst) || ip.dst;
       try {
         const socket = await dialTcp(host, tcp.dport);
@@ -850,7 +1007,47 @@ export function createEngine({ dialTcp, dialUdp, emit, fakeIp = null, mtu = TUN_
         return;
       }
     }
+    if (fakeIp?.inV6Pool?.(ip.dst) && !fakeIp.lookup(ip.dst)) {
+      return;
+    }
     const host = fakeIp?.lookup(ip.dst) || ip.dst;
+    if (udpTable) {
+      const tuple = canonicalTuple({ src: ip.src, sport: udp.sport, dst: ip.dst, dport: udp.dport });
+      const flowKey = makeFlowKey({ entry: "tun", owner: engineOwner, epoch: engineEpoch, tuple });
+      const outcome = acceptUdpDatagram(udpTable, {
+        entry: "tun",
+        owner: engineOwner,
+        epoch: engineEpoch,
+        tuple,
+        key: flowKey,
+        data: udp.data,
+        dns: udp.dport === 53,
+        onRelease: (info) => {
+          if (info.owner === engineOwner && String(info.epoch) === String(engineEpoch) && info.key === flowKey) {
+            forgetAux(flowKey, info.generation);
+          }
+        },
+        onMessage: (msg) => {
+          udpSeen.set(flowKey, Date.now());
+          emit(buildUdpPacket({ src: ip.dst, dst: ip.src, sport: udp.dport, dport: udp.sport, payload: msg }));
+        },
+        open: async (deliver) => {
+          const socket = await dialUdp(host, udp.dport);
+          return datagramFlowHandle(socket, { port: udp.dport, host, deliver });
+        },
+      });
+      if (!outcome.accepted) return;
+      if (udp.dport === 53 || udp.dport === 5353) udpShort.add(flowKey);
+      udpSeen.set(flowKey, Date.now());
+      udpGen.set(flowKey, outcome.generation);
+      capAux();
+      const sent = await outcome.settled;
+      if (sent?.dropped === "write") {
+        log(`udp ${host}:${udp.dport} 发送失败：${sent.error?.message || sent.error || "write"}`);
+        closeUdp(flowKey, { generation: outcome.generation });
+      }
+      return;
+    }
     const key = `${ip.src}:${udp.sport}>${ip.dst}:${udp.dport}`;
     let socket = udpFlows.get(key);
     if (!socket) {
@@ -910,6 +1107,9 @@ export function createEngine({ dialTcp, dialUdp, emit, fakeIp = null, mtu = TUN_
     stats() {
       return { mss: localMss, ooo: { ...oooStats } };
     },
+    udpFlowScope() {
+      return { entry: "tun", owner: engineOwner, epoch: engineEpoch };
+    },
     retransmit() {
       for (const flow of tcpFlows.values()) {
         for (const seg of flow.unacked) emitTcp(flow, seg.seq, seg.flags, seg.payload);
@@ -924,16 +1124,22 @@ export function createEngine({ dialTcp, dialUdp, emit, fakeIp = null, mtu = TUN_
         if (flow.timer) clearTimeout(flow.timer);
         flow.socket?.destroy();
       }
-      for (const socket of udpFlows.values()) {
-        try {
-          socket.close();
-        } catch {
-          /* already closed */
+      if (udpTable) {
+        udpTable.closeOwned({ entry: "tun", owner: engineOwner, epoch: engineEpoch });
+      } else {
+        for (const socket of udpFlows.values()) {
+          try {
+            socket.close();
+          } catch {
+            /* already closed */
+          }
         }
       }
       tcpFlows.clear();
       udpFlows.clear();
       udpSeen.clear();
+      udpShort.clear();
+      udpGen.clear();
     },
   };
 }
@@ -983,6 +1189,7 @@ export function redirectTcp(packet, table, proxyPort) {
  */
 export function flowKeyOf(packet) {
   const buf = packet;
+  if (buf.length && buf[0] >> 4 === 6) return ipv6FlowKey(buf);
   if (buf.length < 20 || buf[0] >> 4 !== 4) return "other";
   const ihl = (buf[0] & 0x0f) * 4;
   const proto = buf[9];

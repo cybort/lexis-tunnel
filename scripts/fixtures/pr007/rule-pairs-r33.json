@@ -1,0 +1,324 @@
+[
+  {
+    "id": "required-identity-public-only",
+    "rulePath": "identity (required)",
+    "config": {
+      "version": 1,
+      "role": "gate",
+      "mode": "fixed-port",
+      "inbounds": [
+        {
+          "protocol": "tunnel",
+          "listen": "0.0.0.0",
+          "port": 18443
+        }
+      ],
+      "identity": {
+        "publicRawB64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "peers": [
+        {
+          "endpoint": "203.0.113.8:443",
+          "publicRawB64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+          "exit": true
+        }
+      ],
+      "link": {
+        "token": "abcdefghijklmnopqrstuvwxyzABCDEF0123456789+/"
+      }
+    },
+    "preflight": {
+      "exit": 3,
+      "ok": false,
+      "ready": false,
+      "codes": [
+        "identity_match_unverified"
+      ],
+      "classes": [
+        "UNKNOWN"
+      ]
+    },
+    "runtime": {
+      "profile": "profileIssues if !identity; does not itself verify private match without unlock",
+      "agent": "unlockIdentity on main only; preflight must not unlock or treat public format as pass",
+      "diff": "required consistency stays UNKNOWN 3 even when public format is OK; does not grant static 0"
+    }
+  },
+  {
+    "id": "required-identity-missing",
+    "rulePath": "identity (required)",
+    "config": {
+      "version": 1,
+      "role": "gate",
+      "inbounds": [
+        {
+          "protocol": "tunnel",
+          "listen": "0.0.0.0",
+          "port": 18443
+        }
+      ],
+      "peers": [
+        {
+          "endpoint": "203.0.113.8:443",
+          "publicRawB64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+          "exit": true
+        }
+      ],
+      "link": {
+        "token": "abcdefghijklmnopqrstuvwxyzABCDEF0123456789+/"
+      }
+    },
+    "options": {
+      "sealExists": false
+    },
+    "preflight": {
+      "exit": 1,
+      "ok": false,
+      "codes": [
+        "identity_missing"
+      ],
+      "classes": [
+        "INVALID"
+      ]
+    },
+    "runtime": {
+      "profile": "profileIssues if !identity",
+      "agent": "main would fail unlock",
+      "diff": "missing+no seal is INVALID 1, not UNKNOWN"
+    }
+  },
+  {
+    "id": "required-identity-seal-only",
+    "rulePath": "identity (required)",
+    "config": {
+      "version": 1,
+      "role": "gate",
+      "inbounds": [
+        {
+          "protocol": "tunnel",
+          "listen": "0.0.0.0",
+          "port": 18443
+        }
+      ],
+      "peers": [
+        {
+          "endpoint": "203.0.113.8:443",
+          "publicRawB64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+          "exit": true
+        }
+      ],
+      "link": {
+        "token": "abcdefghijklmnopqrstuvwxyzABCDEF0123456789+/"
+      }
+    },
+    "options": {
+      "sealExists": true
+    },
+    "preflight": {
+      "exit": 3,
+      "ok": false,
+      "codesInclude": [
+        "seal_only",
+        "identity_match_unverified"
+      ],
+      "classes": [
+        "UNKNOWN"
+      ]
+    },
+    "runtime": {
+      "profile": "profileIssues if !identity",
+      "agent": "unlockIdentity on main",
+      "diff": "seal-only stays UNKNOWN 3; no unlock"
+    }
+  },
+  {
+    "id": "optional-identity-public-only",
+    "rulePath": "identity (required)",
+    "config": {
+      "version": 1,
+      "role": "edge",
+      "mode": "fixed-port",
+      "inbounds": [
+        {
+          "protocol": "socks",
+          "listen": "127.0.0.1",
+          "port": 1080
+        }
+      ],
+      "identity": {
+        "publicRawB64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      }
+    },
+    "preflight": {
+      "exit": 0,
+      "ok": true,
+      "ready": false,
+      "codes": [],
+      "classes": []
+    },
+    "runtime": {
+      "profile": "optional identity may be absent for unjoined edge",
+      "agent": "no unlock required if not joined",
+      "diff": "non-required public format may be static 0; required cases must not"
+    }
+  },
+  {
+    "id": "old-defaults-omitted-keys",
+    "rulePath": "tun.ip6Frag* / icmp6RatePerSec",
+    "config": {
+      "version": 1,
+      "role": "edge",
+      "mode": "fixed-port",
+      "inbounds": [
+        {
+          "protocol": "socks",
+          "listen": "127.0.0.1",
+          "port": 1080
+        }
+      ]
+    },
+    "preflight": {
+      "exit": 0,
+      "ok": true,
+      "defaultsInclude": [
+        "link.udpMax",
+        "tun.ip6FragMaxDatagrams"
+      ]
+    },
+    "runtime": {
+      "profile": "same clamps/defaults",
+      "agent": "tunOf clamps",
+      "diff": "aligned bounds; omit is not INVALID"
+    }
+  },
+  {
+    "id": "legal-extension-warn-udpMaxx",
+    "rulePath": "unknown keys",
+    "config": {
+      "version": 1,
+      "role": "edge",
+      "inbounds": [
+        {
+          "protocol": "socks",
+          "listen": "127.0.0.1",
+          "port": 1080
+        }
+      ],
+      "link": {
+        "udpMaxx": 16
+      }
+    },
+    "preflight": {
+      "exit": 0,
+      "ok": true,
+      "codes": [
+        "unknown_extension"
+      ],
+      "classes": [
+        "WARN"
+      ]
+    },
+    "runtime": {
+      "profile": "spread/ignored",
+      "agent": "ignored",
+      "diff": "aligned: not hard errors; typo-guess not applied"
+    }
+  },
+  {
+    "id": "explicit-oor-udpMax",
+    "rulePath": "link.udpMax",
+    "config": {
+      "version": 1,
+      "role": "edge",
+      "inbounds": [
+        {
+          "protocol": "socks",
+          "listen": "127.0.0.1",
+          "port": 1080
+        }
+      ],
+      "link": {
+        "udpMax": 99999
+      }
+    },
+    "preflight": {
+      "exit": 1,
+      "ok": false,
+      "codes": [
+        "out_of_range"
+      ],
+      "classes": [
+        "INVALID"
+      ]
+    },
+    "runtime": {
+      "profile": "clamp 4\u20134096 fallback 64",
+      "agent": "clampUdpLimit fallback 64",
+      "diff": "preflight refuses explicit OOR; agent/profile clamp"
+    }
+  },
+  {
+    "id": "mode-typo-invalid",
+    "rulePath": "mode",
+    "config": {
+      "version": 1,
+      "role": "edge",
+      "mode": "sistem-forward",
+      "inbounds": [
+        {
+          "protocol": "socks",
+          "listen": "127.0.0.1",
+          "port": 1080
+        }
+      ]
+    },
+    "preflight": {
+      "exit": 1,
+      "ok": false,
+      "codes": [
+        "mode"
+      ],
+      "classes": [
+        "INVALID"
+      ]
+    },
+    "runtime": {
+      "profile": "normalize typo/missing \u2192 fixed-port",
+      "agent": "!== system-forward treated as fixed-port",
+      "diff": "preflight does not silently accept typo (stricter than normalize/agent)"
+    }
+  },
+  {
+    "id": "tls-verify-false-warn",
+    "rulePath": "profileIssues WARN set",
+    "config": {
+      "version": 1,
+      "role": "edge",
+      "inbounds": [
+        {
+          "protocol": "socks",
+          "listen": "127.0.0.1",
+          "port": 1080
+        }
+      ],
+      "outer": {
+        "tlsVerify": false
+      }
+    },
+    "preflight": {
+      "exit": 0,
+      "ok": true,
+      "codes": [
+        "tls_verify"
+      ],
+      "classes": [
+        "WARN"
+      ]
+    },
+    "runtime": {
+      "profile": "same string in one undifferentiated list",
+      "agent": "logs hint",
+      "diff": "preflight does not treat those strings as INVALID"
+    }
+  }
+]

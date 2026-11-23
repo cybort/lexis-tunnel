@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import { buildUdpPacket, createEngine, dropInfo } from "../public/agent/lexis-tun.mjs";
+import { decide, ipv6ObservationSnapshot } from "../public/agent/lexis-agent.mjs";
 
 function v6(next, len = 40) {
   const b = Buffer.alloc(len);
@@ -65,5 +66,12 @@ test("agent wires onDrop6 and exports the IPv6 observation metrics", () => {
   const src = fs.readFileSync(new URL("../public/agent/lexis-agent.mjs", import.meta.url), "utf8");
   assert.match(src, /onDrop6: onTunDrop,/);
   for (const name of ["lexis_ipv6_rx_total{proto=", "lexis_ipv6_drop_total{reason=", "lexis_ipv6_flow_open_total{proto=", "lexis_tun_unparsed_total{version="]) assert.ok(src.includes(name), name);
-  assert.match(src, /function decide\(config, query\) \{\n {2}const decision = decideRule\(config, query\);/);
+  // Product behaviour: decide() still records ipv6 flow-open observations after the
+  // PR-005 identity wiring. The old source regex expected decide() to call decideRule()
+  // directly and is not a behaviour assertion.
+  const before = ipv6ObservationSnapshot();
+  const decision = decide({ processDefault: "proxy", rules: [] }, { host: "2001:db8::1", ip: "2001:db8::1", port: "443", network: "tcp" });
+  const after = ipv6ObservationSnapshot();
+  assert.equal(decision.action, "proxy");
+  assert.equal((after.open["tcp,proxy"] || 0) - (before.open["tcp,proxy"] || 0), 1);
 });

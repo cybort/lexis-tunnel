@@ -1,0 +1,139 @@
+[
+  {
+    "id": "required-identity-public-only",
+    "runtime": {
+      "identityIsNull": true,
+      "mode": "fixed-port",
+      "issuesMatch": [
+        "要有本机身份"
+      ]
+    },
+    "allowedDiffs": [
+      {
+        "id": "required-public-only-preflight-unknown-vs-runtime-missing-identity",
+        "preflightCode": "identity_match_unverified",
+        "runtimeIdentityIsNull": true,
+        "runtimeIssuesMatch": [
+          "要有本机身份"
+        ],
+        "reason": "normalizeIdentity requires publicJwk and privateJwk, so public-only becomes null and profileIssues reports missing identity; preflight treats required public-format-ok as unverified UNKNOWN 3 and must not grant static 0. Neither path unlocks."
+      }
+    ]
+  },
+  {
+    "id": "required-identity-missing",
+    "runtime": {
+      "identityIsNull": true,
+      "issuesMatch": [
+        "要有本机身份"
+      ]
+    },
+    "allowedDiffs": [
+      {
+        "id": "missing-identity-both-flag",
+        "preflightCode": "identity_missing",
+        "runtimeIdentityIsNull": true,
+        "runtimeIssuesMatch": [
+          "要有本机身份"
+        ],
+        "reason": "Both sides flag absence of required identity. preflight classifies INVALID identity_missing; profileIssues emits the missing-identity string. No unlock."
+      }
+    ]
+  },
+  {
+    "id": "required-identity-seal-only",
+    "runtime": {
+      "identityIsNull": true,
+      "issuesMatch": [
+        "要有本机身份"
+      ]
+    },
+    "allowedDiffs": [
+      {
+        "id": "seal-only-preflight-unknown-vs-runtime-missing-identity",
+        "preflightCode": "seal_only",
+        "runtimeIdentityIsNull": true,
+        "runtimeIssuesMatch": [
+          "要有本机身份"
+        ],
+        "reason": "sealExists is a preflight option only; normalizeProfile/profileIssues do not unlock a seal and still report missing identity. preflight keeps seal-only as UNKNOWN 3."
+      }
+    ]
+  },
+  {
+    "id": "optional-identity-public-only",
+    "runtime": {
+      "identityIsNull": true,
+      "issuesExactEmpty": true
+    },
+    "allowedDiffs": []
+  },
+  {
+    "id": "old-defaults-omitted-keys",
+    "runtime": {
+      "udpMax": 64,
+      "ip6FragMaxDatagrams": 32,
+      "mode": "fixed-port",
+      "issuesExactEmpty": true
+    },
+    "allowedDiffs": []
+  },
+  {
+    "id": "legal-extension-warn-udpMaxx",
+    "runtime": {
+      "udpMax": 64,
+      "issuesExactEmpty": true
+    },
+    "allowedDiffs": [
+      {
+        "id": "unknown-extension-preflight-warn-runtime-drops",
+        "preflightCode": "unknown_extension",
+        "runtimeUdpMax": 64,
+        "runtimeIssuesExactEmpty": true,
+        "reason": "preflight WARNs on unknown extension udpMaxx; normalizeProfile silently drops it and keeps default udpMax 64; profileIssues has no typo or unknown-key string."
+      }
+    ]
+  },
+  {
+    "id": "explicit-oor-udpMax",
+    "runtime": {
+      "udpMax": 64,
+      "issuesExactEmpty": true
+    },
+    "allowedDiffs": [
+      {
+        "id": "explicit-oor-preflight-invalid-runtime-clamps",
+        "preflightCode": "out_of_range",
+        "runtimeUdpMax": 64,
+        "runtimeIssuesExactEmpty": true,
+        "reason": "preflight refuses explicit OOR as INVALID; normalizeProfile clampNum falls back to default 64; profileIssues does not surface the original out-of-range value."
+      }
+    ]
+  },
+  {
+    "id": "mode-typo-invalid",
+    "runtime": {
+      "mode": "fixed-port",
+      "issuesExactEmpty": true
+    },
+    "allowedDiffs": [
+      {
+        "id": "mode-typo-preflight-invalid-runtime-swallows",
+        "preflightCode": "mode",
+        "runtimeMode": "fixed-port",
+        "runtimeIssuesExactEmpty": true,
+        "reason": "preflight does not silently accept a mode typo (INVALID); normalizeProfile maps an unrecognized mode to fixed-port and profileIssues has no mode typo string."
+      }
+    ]
+  },
+  {
+    "id": "tls-verify-false-warn",
+    "runtime": {
+      "tlsVerify": false,
+      "issuesMatch": [
+        "校验证书"
+      ]
+    },
+    "allowedDiffs": []
+  }
+]

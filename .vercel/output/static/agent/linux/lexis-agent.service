@@ -4,8 +4,8 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=@NODE@ @HOME@/.config/lexis/lexis-agent.mjs
-WorkingDirectory=@HOME@/.config/lexis
+ExecStart=@NODE@ @HOME@/.config/lexis/public/agent/lexis-agent.mjs
+WorkingDirectory=@HOME@/.config/lexis/public/agent
 Restart=always
 RestartSec=3
 

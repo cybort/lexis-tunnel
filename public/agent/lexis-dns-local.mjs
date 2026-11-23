@@ -64,7 +64,7 @@ export async function startDnsLocal({ host = "127.0.0.1", host6 = "", port = 0, 
     bump(stats.hijack, `${proto},${family}`);
     const qtype = dnsQtype(query);
     let reply = fakeIp ? answerDns(query, fakeIp) : null;
-    let result = reply ? (qtype === "AAAA" ? "empty" : "fakeip") : "relay";
+    let result = reply ? (reply.readUInt16BE(6) === 0 ? "empty" : "fakeip") : "relay";
     if (!reply && qtype !== "bad") {
       try {
         reply = await relay(proto, Buffer.from(query), upstream);

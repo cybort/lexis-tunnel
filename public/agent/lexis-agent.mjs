@@ -5,7 +5,6 @@
  * TCP, TLS and WebSocket only carry the prose. SOCKS may ask for a username.
  */
 import { execFile, execFileSync } from "node:child_process";
-import { timingSafeEqual } from "node:crypto";
 import { createSocket as createUdp } from "node:dgram";
 import { lookup } from "node:dns";
 import { createServer as createTcp, connect as connectTcp, isIPv6, Socket } from "node:net";
@@ -13,12 +12,32 @@ import { createServer as createHttp } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, readlinkSync, statSync, read as readFd, write as writeFd, chmodSync, closeSync } from "node:fs";
 import { Duplex } from "node:stream";
 import { createRequire } from "node:module";
-import { platform } from "node:os";
+import { networkInterfaces, platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { acceptSession, connectSession, halfOpen, dialOuter, hopCount, listenOuter, nodeFromIdentity, openIdentityVault, parseOpen, pipeMux, programFromStored, setFrameOptions, startKdfPool, vaultFromStored } from "./lexis-frame.mjs";
 import { serveHttpProxy, classifyFraming, hostsAgree, sanitizeHeaders } from "./lexis-http.mjs";
-import { answerDns, buildDnsQuery, buildTcpPacket, buildUdpPacket, createEngine, createFakeIp, createFlowQueue, parseIpv4, parseTcp, parseUdp, redirectTcp } from "./lexis-tun.mjs";
+import { answerDns, buildDnsQuery, buildTcpPacket, buildUdpPacket, createEngine, createFakeIp, createFlowQueue, gateDestination, parseIpv4, parseTcp, parseUdp, redirectTcp } from "./lexis-tun.mjs";
+import { acceptUdpDatagram, createUdpFlowTable, datagramFlowHandle, streamFlowHandle, makeFlowKey, canonicalHost, canonicalTuple, nextUdpOwner, clampUdpLimit, clampRebuildWaitMs, UDP_LIMIT_BOUNDS, normalizeUdpLimits } from "./lexis-udp-flow.mjs";
+import { ensureIpv6Pool, ipv6FakeIpEnabled, ipv6PoolConflict, persistIpv6PoolToConfigFile, svcbModeOf, FAKEIP6_POOL_CONFLICT, FAKEIP6_UNMAPPED } from "./lexis-dns6.mjs";
+import { assessWintunLoad, classifyWintunPacket, invalidWindowsMethodMessage, windowsMethodForwardKind, wintunForwardScript, wintunTakeoverDecision } from "./windows/lexis-wintun.mjs";
+import { buildWintunStartupPlan, createExecFileRunner, createWintunJournal, describeWintunStartup, runWintunCleanup, runWintunStartup } from "./windows/lexis-wintun-startup.mjs";
+import { buildAndroidVpnSession } from "./android/lexis-android-capture.mjs";
+import { cidrContains, isCidr, isIp } from "./lexis-ip.mjs";
+import { loopbackHost, metricsAllowed, resolveStatusListen, sameSecret } from "../../scripts/lexis-status-auth.mjs";
+import { buildInProcessSnapshot, evaluateReadiness, failClosedReport, heartbeatValidated, httpReadyPayload, interpretTakeoverScriptResult, reportContextFromStartedConfig } from "../../scripts/lexis-readiness.mjs";
+import { createAgentDiagWiring } from "../../scripts/lexis-diag-synth.mjs";
+import { createProductionReadinessStore } from "../../scripts/lexis-readiness-events.mjs";
+import { classifyStaticConfig, formatStaticReloadLog } from "../../scripts/lexis-readiness-static.mjs";
+import {
+  acceptedSocketFlow,
+  applyPolicy,
+  attributeLinuxProcInode,
+  emptyIdentity,
+  IDENTITY_STATUS,
+  ignoredPacketMetaPid,
+  matchedIdentity,
+} from "./lexis-attribution.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const configPath = process.argv.includes("--config")
@@ -59,7 +78,67 @@ let activeConfig = null;
 // U1: Linux system takeover with redirect / tproxy. Listener failures are collected here
 // and checked before any rule is installed; a refusal closes what was opened and leaves
 // the rules untouched (no "TCP only, UDP direct" fallback).
-const takeover = { failed: [], refused: "", labels: [], closers: [] };
+const takeover = { failed: [], refused: "", labels: [], closers: [], applied: false, noTransparentEntry: false };
+let statusOwnerEpoch = 1;
+const readinessStore = createProductionReadinessStore({
+  ownerGeneration: statusOwnerEpoch,
+  nowMonoMs: 0,
+  clock: () => Number(process.hrtime.bigint() / 1000000n),
+});
+
+let listenerFailedCount = 0;
+
+function noteListenerFailed() {
+  listenerFailedCount += 1;
+}
+
+function addListener(text) {
+  Array.prototype.push.call(state.listeners, text);
+  readinessStore.listenerBound();
+}
+
+function dropTakeoverListeners() {
+  const before = state.listeners.length;
+  state.listeners = state.listeners.filter((item) => !takeover.labels.includes(item));
+  const removed = before - state.listeners.length;
+  if (removed > 0) readinessStore.listenerUnbound(removed);
+}
+
+function syncReadinessPeers(config) {
+  const cfg = config || activeConfig || {};
+  readinessStore.setHeartbeat(cfg.heartbeatSec, heartbeatValidated(cfg.heartbeatSec));
+  readinessStore.setRole(cfg.role);
+  if (cfg.role === "edge") {
+    const keys = peerList(cfg).map((peer) => peer.id || peer.publicRawB64).filter(Boolean);
+    readinessStore.setRequiredPeers(keys);
+  } else {
+    readinessStore.setRequiredPeers(null);
+  }
+}
+
+function recordStaticFromConfig(config) {
+  const result = classifyStaticConfig(config);
+  if (result.status === "READY" || result.status === "UNKNOWN") readinessStore.observeStatic(result);
+  else readinessStore.noteStaticFailed(result.reasonCode);
+}
+
+function reloadLogTokens(...configs) {
+  const tokens = [];
+  for (const cfg of configs) {
+    const token = cfg?.link?.token;
+    if (token) tokens.push(String(token));
+  }
+  return tokens;
+}
+
+function readinessPlatform() {
+  const plat = platform();
+  if (plat === "win32") return "windows";
+  if (plat === "linux") return "linux";
+  if (plat === "android") return "android";
+  return "unknown";
+}
+
 // U2: local DNS service (lexis-dns-local.mjs). `wanted` = what the started config asked for;
 // `listening` / `hijacked` = what is actually in place; the status page only shows taken over
 // when both are true.
@@ -124,7 +203,7 @@ function loadConfig() {
 }
 
 function absorb(geosite, geoip, text, fallback) {
-  const cidr = (value) => /^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(value);
+  const cidr = (value) => isCidr(value);
   for (const line of String(text || "").split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
@@ -137,7 +216,7 @@ function absorb(geosite, geoip, text, fallback) {
       continue;
     }
     if (!value) {
-      if (fallback === "geoip" && head.includes("/")) geoip.remote = [...(geoip.remote || []), head];
+      if (fallback === "geoip" && isCidr(head)) geoip.remote = [...(geoip.remote || []), head];
       else if (fallback === "geosite") geosite.remote = [...(geosite.remote || []), head.toLowerCase()];
       continue;
     }
@@ -191,23 +270,6 @@ async function pullResources(config) {
   state.resources = notes.length ? notes.join(" · ") : "未配置远程词表";
 }
 
-function ip4(ip) {
-  return ip.split(".").reduce((acc, part) => ((acc << 8) | Number(part)) >>> 0, 0);
-}
-
-function isIp(value) {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(value);
-}
-
-function cidrContains(cidr, ip) {
-  const [base, bitsRaw] = cidr.split("/");
-  if (!isIp(base) || !isIp(ip)) return false;
-  const bits = bitsRaw === undefined ? 32 : Number(bitsRaw);
-  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
-  const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
-  return (ip4(base) & mask) === (ip4(ip) & mask);
-}
-
 function processHits(actual, ruleName) {
   const want = String(ruleName || "").trim().toLowerCase();
   if (!want) return false;
@@ -231,7 +293,16 @@ function onTunDrop(info) {
 }
 
 function decide(config, query) {
-  const decision = decideRule(config, query);
+  const identity = query.identity && query.identity.status
+    ? query.identity
+    : emptyIdentity(IDENTITY_STATUS.absent, "no flow identity on this query; query.process is not an identity");
+  const book = lists(config);
+  const decision = applyPolicy(config, query, identity, {
+    cidrContains,
+    isIp,
+    geoip: book.geoip,
+    geosite: book.geosite,
+  });
   const target = String(query.ip || query.host || "").replace(/^\[|\]$/g, "");
   if (target.includes(":") && isIPv6(target)) bump(ipv6Stats.open, `${String(query.network || "tcp").toLowerCase()},${decision.action}`);
   return decision;
@@ -283,9 +354,13 @@ function linkOf(config) {
     allowLan: link.allowLan === true,
     handshakeMs: Number.isInteger(Number(link.handshakeMs)) && Number(link.handshakeMs) >= 1000 ? Number(link.handshakeMs) : 10000,
     dialMs: Number.isInteger(Number(link.dialMs)) && Number(link.dialMs) >= 1000 ? Number(link.dialMs) : 10000,
-    udpIdleMs: Number.isInteger(Number(link.udpIdleMs)) && Number(link.udpIdleMs) >= 1000 ? Number(link.udpIdleMs) : 60000,
-    udpAssociateIdleMs: Number.isInteger(Number(link.udpAssociateIdleMs)) && Number(link.udpAssociateIdleMs) >= 1000 ? Number(link.udpAssociateIdleMs) : 120000,
-    udpMax: Number.isInteger(Number(link.udpMax)) && Number(link.udpMax) >= 4 ? Number(link.udpMax) : 64,
+    udpIdleMs: clampUdpLimit(link.udpIdleMs, UDP_LIMIT_BOUNDS.udpIdleMs),
+    udpAssociateIdleMs: clampUdpLimit(link.udpAssociateIdleMs, UDP_LIMIT_BOUNDS.udpAssociateIdleMs),
+    udpMax: clampUdpLimit(link.udpMax, UDP_LIMIT_BOUNDS.max),
+    udpOpenQueuePackets: clampUdpLimit(link.udpOpenQueuePackets, UDP_LIMIT_BOUNDS.queuePackets),
+    udpOpenQueueBytes: clampUdpLimit(link.udpOpenQueueBytes, UDP_LIMIT_BOUNDS.queueBytes),
+    udpQueueTtlMs: clampUdpLimit(link.udpQueueTtlMs, UDP_LIMIT_BOUNDS.queueTtlMs),
+    udpRebuildWaitMs: clampRebuildWaitMs(link.udpRebuildWaitMs),
     maxHalfOpen: Number.isInteger(Number(link.maxHalfOpen)) && Number(link.maxHalfOpen) >= 1 ? Number(link.maxHalfOpen) : 512,
     maxHalfOpenPerIp: Number.isInteger(Number(link.maxHalfOpenPerIp)) && Number(link.maxHalfOpenPerIp) >= 1 ? Number(link.maxHalfOpenPerIp) : 8,
     halfOpenPrefixV4: Number.isInteger(Number(link.halfOpenPrefixV4)) && Number(link.halfOpenPrefixV4) >= 0 && Number(link.halfOpenPrefixV4) <= 32 ? Number(link.halfOpenPrefixV4) : 24,
@@ -404,8 +479,9 @@ function allowHit(config, host, port) {
     const item = String(raw || "").trim().toLowerCase();
     if (!item) continue;
     if (item.includes("/")) {
-      const base = item.split("/")[0];
+      const base = item.split("/")[0].replace(/^\[|\]$/g, "");
       if (ipv4Parts(base) && ipv4Parts(name) && cidrContains(item, name)) return true;
+      if (!ipv4Parts(base) && !ipv4Parts(name) && cidrContains(item, name)) return true;
       continue;
     }
     const bracket = item.match(/^\[(.+)\]:(\d+)$/);
@@ -580,8 +656,10 @@ function estimateTokenBits(token) {
   if (alphabet < 10) alphabet = Math.max(s.size, 2);
   return Math.floor(token.length * Math.log2(alphabet));
 }
-function genToken() {
-  const raw = crypto.getRandomValues(new Uint8Array(16));
+/** 32 CSPRNG bytes, unpadded base64url (43 chars). Matches mintHandshakeToken.
+ * The existing 128 charset heuristic is a separate gate, not a proof of source entropy. */
+export function genToken() {
+  const raw = crypto.getRandomValues(new Uint8Array(32));
   return Buffer.from(raw).toString("base64url");
 }
 
@@ -608,9 +686,44 @@ function dnsLocalWanted(config) {
 function translateHost(config, host) {
   // U2: while the local service answers, FakeIPs it handed out keep mapping back even if the
   // live config has flipped dnsRedirect (the change only applies after a restart).
-  if (!dnsWanted(config) && !(dnsLocal.listening && dnsLocal.fake)) return host;
-  const name = fakeNames.lookup(String(host || ""));
-  return name || host;
+  const raw = String(host || "");
+  if (!dnsWanted(config) && !(dnsLocal.listening && dnsLocal.fake) && !ipv6FakeIpEnabled(config) && !fakeNames.prefix?.()) {
+    return raw;
+  }
+  const dest = gateDestination(fakeNames, raw);
+  if (dest.unmapped) return "";
+  if (dest.host) return dest.host;
+  return raw;
+}
+
+function applyIpv6FakePool(config, { persist = false, routesText = "", addrText = "" } = {}) {
+  const ensured = ensureIpv6Pool(config);
+  if (!ensured.enabled || !ensured.pool) return ensured;
+  const conflict = ipv6PoolConflict({
+    pool: ensured.pool,
+    deny: ensured.deny,
+    routesText,
+    addrText,
+    bypass: config?.network?.ipv6Bypass || [],
+  });
+  if (!conflict.conflict) {
+    fakeNames.setIpv6Pool(ensured.pool, { aaaa: true, svcbMode: svcbModeOf(config) });
+    if (persist && ensured.persist) persistIpv6PoolToConfigFile(configPath, ensured.pool);
+  }
+  return { ...ensured, conflict };
+}
+
+function readHostIpv6Tables() {
+  const run = (args) => {
+    try {
+      return { ok: true, text: execFileSync("ip", args, { encoding: "utf8", timeout: 3000 }) };
+    } catch (err) {
+      return { ok: false, text: "", error: err?.message || String(err) };
+    }
+  };
+  const routes = run(["-6", "route", "show", "table", "all"]);
+  const addrs = run(["-6", "addr"]);
+  return { routes, addrs, ok: routes.ok && addrs.ok };
 }
 
 // tun user-space TCP knobs (config.tun). mtu sets the MSS announced in SYN|ACK (mtu - 40);
@@ -625,7 +738,31 @@ function tunOf(config) {
     oooMaxBytes: int(tun.oooMaxBytes, 0, 65535, 65535),
     oooMaxSegs: int(tun.oooMaxSegs, 0, 4096, 64),
     oooTotalBytes: int(tun.oooTotalBytes, 0, 1 << 30, 8 << 20),
+    ip6ExtMaxHeaders: int(tun.ip6ExtMaxHeaders, 0, 8, 8),
+    ip6ExtMaxBytes: int(tun.ip6ExtMaxBytes, 0, 512, 512),
+    ip6FragMaxDatagrams: int(tun.ip6FragMaxDatagrams, 1, 32, 32),
+    ip6FragTotalBytes: int(tun.ip6FragTotalBytes, 1, 1048576, 1048576),
+    ip6FragTimeoutMs: int(tun.ip6FragTimeoutMs, 1, 5000, 5000),
+    icmp6RatePerSec: int(tun.icmp6RatePerSec, 1, 50, 50),
   };
+}
+
+let sharedUdpFlows = null;
+function udpFlowTable(config) {
+  if (!sharedUdpFlows) {
+    sharedUdpFlows = createUdpFlowTable({
+      limits: () => {
+        const link = linkOf(activeConfig || config);
+        return normalizeUdpLimits({
+          max: link.udpMax,
+          queuePackets: link.udpOpenQueuePackets,
+          queueBytes: link.udpOpenQueueBytes,
+          queueTtlMs: link.udpQueueTtlMs,
+        });
+      },
+    });
+  }
+  return sharedUdpFlows;
 }
 
 function lexiconEngine(config, emit) {
@@ -638,6 +775,7 @@ function lexiconEngine(config, emit) {
     log,
     udpIdleMs: linkOf(config).udpIdleMs,
     udpMax: linkOf(config).udpMax,
+    udpTable: udpFlowTable(config),
     loopGuard: peerAddrs(config),
     onLoopDrop: (ip) => {
       tunLoopDrops += 1;
@@ -736,14 +874,18 @@ async function sessionFor(config, peer) {
     });
     void session.whenClosed().then(() => {
       if (lexSessions.get(key) === job) lexSessions.delete(key);
+      readinessStore.outboundClosed(key, job);
     });
+    readinessStore.outboundEstablished(key, job);
     return session;
   })();
   lexSessions.set(key, job);
+  readinessStore.outboundPending(key, job);
   try {
     return await job;
   } catch (err) {
     lexSessions.delete(key);
+    readinessStore.outboundClosed(key, job);
     downUntil.set(key, Date.now() + 1500);
     throw err;
   }
@@ -1101,18 +1243,88 @@ async function acceptTunnel(socket, pipeReady, config, refuse = false) {
       program: programFromStored(config.honeyProgram),
       sourceIp: sourceIp(socket),
       onReady: (ready) => {
-        if (ready.peerId) inboundSessions.set(ready.peerId, ready);
+        if (ready.peerId) {
+          inboundSessions.set(ready.peerId, ready);
+          readinessStore.inboundEstablished(ready.peerId);
+        }
       },
       onStream: (stream) => void handleRemoteStream(stream, activeConfig || config, { peerId: stream.session.peerId || "" }),
     });
-    if (session.peerId) inboundSessions.set(session.peerId, session);
+    if (session.peerId) {
+      inboundSessions.set(session.peerId, session);
+      readinessStore.inboundEstablished(session.peerId);
+    }
     await session.whenClosed();
   } catch (err) {
     log(`隧道拒绝 ${err.message || err} (halfOpen=${halfOpen.total} refused=${halfOpen.refused} silent=${halfOpen.silent})`);
     socket.destroy();
   } finally {
-    if (session?.peerId && inboundSessions.get(session.peerId) === session) inboundSessions.delete(session.peerId);
+    if (session?.peerId && inboundSessions.get(session.peerId) === session) {
+      inboundSessions.delete(session.peerId);
+      readinessStore.inboundClosed(session.peerId);
+    }
   }
+}
+
+function linuxProcIo() {
+  return {
+    readTable(table) {
+      const path = `/proc/net/${table}`;
+      if (!existsSync(path)) return "";
+      return readFileSync(path, "utf8");
+    },
+    listPids() {
+      return readdirSync("/proc").filter((pid) => /^\d+$/.test(pid));
+    },
+    listFds(pid) {
+      return readdirSync(`/proc/${pid}/fd`);
+    },
+    readlinkFd(pid, fd) {
+      return readlinkSync(`/proc/${pid}/fd/${fd}`);
+    },
+    readComm(pid) {
+      return readFileSync(`/proc/${pid}/comm`, "utf8");
+    },
+    localAddresses: hostLocalAddresses(),
+  };
+}
+
+function hostLocalAddresses() {
+  const out = [];
+  try {
+    const map = networkInterfaces() || {};
+    for (const rows of Object.values(map)) {
+      for (const row of rows || []) {
+        if (row?.address) out.push(row.address);
+      }
+    }
+  } catch {
+    /* loopback-only proof remains */
+  }
+  return out;
+}
+
+function attributeLiveEntry(flow = {}) {
+  ignoredPacketMetaPid(flow.packetMeta);
+  const plat = platform();
+  if (plat === "linux") {
+    return attributeLinuxProcInode(flow, { ...linuxProcIo(), tables: flow.tables || ["tcp", "tcp6"] });
+  }
+  if (plat === "android") {
+    return emptyIdentity(
+      IDENTITY_STATUS.notRun,
+      "Android UID/package lookup is not wired; a Termux /proc walk is not a VpnService identity",
+      { source: "android-uid" },
+    );
+  }
+  if (plat === "win32") {
+    return emptyIdentity(
+      IDENTITY_STATUS.notRun,
+      "Windows owner-PID table lookup has not been run; powershell first-result is not used as identity",
+      { source: "windows-owner-table" },
+    );
+  }
+  return emptyIdentity(IDENTITY_STATUS.unsupported, `no identity provider for platform ${plat}`);
 }
 
 async function findProcess(port) {
@@ -1277,8 +1489,8 @@ function handleSocks(socket, config) {
       return;
     }
     void (async () => {
-      const processName = await findProcess(socket.remotePort);
-      const decision = decide(config, { host, ip: isIp(host) ? host : "", process: processName, port: String(port), network: "tcp" });
+      const identity = attributeLiveEntry(acceptedSocketFlow(socket, { tables: ["tcp", "tcp6"] }));
+      const decision = decide(config, { host, ip: isIp(host) ? host : "", port: String(port), network: "tcp", identity });
       if (decision.action === "reject") {
         note(decision, `${host}:${port}`);
         socket._lexisReplied = true;
@@ -1290,13 +1502,6 @@ function handleSocks(socket, config) {
     })();
   });
   socket.on("error", () => socket.destroy());
-}
-
-function sameSecret(left, right) {
-  const a = Buffer.from(String(left));
-  const b = Buffer.from(String(right));
-  if (a.length !== b.length || a.length === 0) return false;
-  return timingSafeEqual(a, b);
 }
 
 function parseSocksUdp(msg) {
@@ -1365,8 +1570,9 @@ function socksUdpPacket(host, port, data) {
 
 function startUdpAssociate(socket, config) {
   const udp = createUdp("udp4");
-  const streams = new Map();
-  const directs = new Map();
+  const associateOwner = nextUdpOwner("socks-assoc");
+  const associateEpoch = 1;
+  const table = udpFlowTable(config);
   let client = null;
   let closed = false;
   const associateIdleMs = linkOf(config).udpAssociateIdleMs;
@@ -1403,16 +1609,7 @@ function startUdpAssociate(socket, config) {
     } catch {
       /* already closed */
     }
-    for (const stream of streams.values()) void stream.close();
-    streams.clear();
-    for (const direct of directs.values()) {
-      try {
-        direct.close();
-      } catch {
-        /* already closed */
-      }
-    }
-    directs.clear();
+    table.closeOwned({ entry: "socks", owner: associateOwner, epoch: associateEpoch });
   };
   udp.on("error", () => socket.destroy());
   udp.bind(0, "127.0.0.1", () => {
@@ -1432,11 +1629,20 @@ function startUdpAssociate(socket, config) {
     void (async () => {
       if (closed) return;
       try {
+        const identity = client
+          ? attributeLiveEntry(acceptedSocketFlow({
+              remoteAddress: client.address,
+              remotePort: client.port,
+              localAddress: udp.address()?.address,
+              localPort: udp.address()?.port,
+            }, { tables: ["udp", "udp6"] }))
+          : emptyIdentity(IDENTITY_STATUS.absent, "SOCKS UDP associate has no client address yet");
         const decision = decide(config, {
           host: parsed.host,
           ip: isIp(parsed.host) ? parsed.host : "",
           port: String(parsed.port),
           network: "udp",
+          identity,
         });
         note(decision, `udp ${parsed.host}:${parsed.port}`);
         if (decision.action === "reject") return;
@@ -1446,63 +1652,44 @@ function startUdpAssociate(socket, config) {
             if (!err) armAssociateIdle();
           });
         };
-        if (decision.action !== "proxy") {
-          const key = `d:${parsed.host}:${parsed.port}`;
-          let direct = directs.get(key);
-          if (!direct) {
-            if (closed) return;
-            direct = createUdp(String(parsed.host).includes(":") ? "udp6" : "udp4");
-            if (closed) {
-              try {
-                direct.close();
-              } catch {
-                /* already closed */
+        const mode = decision.action === "proxy" ? "proxy" : "direct";
+        const outcome = acceptUdpDatagram(table, {
+          entry: "socks",
+          owner: associateOwner,
+          epoch: associateEpoch,
+          tuple: canonicalTuple({ mode, host: parsed.host, port: parsed.port }),
+          data: parsed.data,
+          dns: Number(parsed.port) === 53,
+          onMessage: sendBack,
+          open: async (deliver) => {
+            if (closed) throw new Error("关联已关");
+            if (mode !== "proxy") {
+              const direct = createUdp(String(parsed.host).includes(":") ? "udp6" : "udp4");
+              if (closed) {
+                try {
+                  direct.close();
+                } catch {
+                  /* already closed */
+                }
+                throw new Error("关联已关");
               }
-              return;
+              return datagramFlowHandle(direct, { port: parsed.port, host: parsed.host, deliver });
             }
-            direct.on("message", sendBack);
-            direct.on("error", () => {
-              directs.delete(key);
-              try {
-                direct.close();
-              } catch {
-                /* already closed */
-              }
+            const peer = choosePeer(config);
+            if (!peer || !config.identity?.privateJwk) throw new Error("没有加入的节点");
+            const stream = await openAcrossRebuild(config, peer, `udp ${parsed.host} ${parsed.port}`, {
+              waitMs: linkOf(config).udpRebuildWaitMs,
             });
-            directs.set(key, direct);
-          }
-          if (closed) return;
-          direct.send(parsed.data, parsed.port, parsed.host, (err) => {
-            if (!err) armAssociateIdle();
-          });
-          return;
-        }
-        const key = `${parsed.host}:${parsed.port}`;
-        let stream = streams.get(key);
-        if (!stream) {
-          const peer = choosePeer(config);
-          if (!peer || !config.identity?.privateJwk) return;
-          if (closed) return;
-          const session = await sessionFor(config, peer);
-          if (closed) return;
-          stream = await session.open(`udp ${parsed.host} ${parsed.port}`);
-          if (closed) {
-            void stream.close();
-            return;
-          }
-          streams.set(key, stream);
-          const pump = async () => {
-            for (;;) {
-              const chunk = await stream.read();
-              if (!chunk) return;
-              sendBack(chunk);
+            if (closed) {
+              void stream.close();
+              throw new Error("关联已关");
             }
-          };
-          void pump();
-        }
-        if (closed) return;
-        await stream.write(parsed.data);
-        armAssociateIdle();
+            return streamFlowHandle(stream, { deliver });
+          },
+        });
+        if (!outcome.accepted) return;
+        const sent = await outcome.settled;
+        if (sent?.submitted) armAssociateIdle();
       } catch (err) {
         log(`udp ${parsed.host}:${parsed.port} 失败：${err.message || err}`);
       }
@@ -1568,11 +1755,18 @@ function muxDuplex(stream) {
   return duplex;
 }
 
-function dialTcp(config, host, port) {
+function dialTcp(config, host, port, opts = {}) {
   return new Promise((resolve, reject) => {
     const live = activeConfig || config;
     const name = translateHost(live, host);
-    const decision = decide(live, { host: name, ip: isIp(name) ? name : "", port: String(port), network: "tcp" });
+    if (!name) {
+      reject(new Error(FAKEIP6_UNMAPPED));
+      return;
+    }
+    const identity = opts.identity && opts.identity.status
+      ? opts.identity
+      : emptyIdentity(IDENTITY_STATUS.absent, "TUN/engine dialTcp has no flow identity on this path");
+    const decision = decide(live, { host: name, ip: isIp(name) ? name : "", port: String(port), network: "tcp", identity });
     if (decision.action === "reject") {
       note(decision, `${name}:${port}`);
       reject(new Error(decision.reason));
@@ -1625,15 +1819,19 @@ async function openAcrossRebuild(config, peer, command, { open = sessionFor, wai
   }
 }
 
-async function dialUdp(config, host, port) {
+async function dialUdp(config, host, port, opts = {}) {
   const live = activeConfig || config;
   const name = translateHost(live, host);
-  const decision = decide(live, { host: name, ip: isIp(name) ? name : "", port: String(port), network: "udp" });
+  if (!name) throw new Error(FAKEIP6_UNMAPPED);
+  const identity = opts.identity && opts.identity.status
+    ? opts.identity
+    : emptyIdentity(IDENTITY_STATUS.absent, "TUN/engine dialUdp has no flow identity on this path");
+  const decision = decide(live, { host: name, ip: isIp(name) ? name : "", port: String(port), network: "udp", identity });
   if (decision.action === "reject") throw new Error(decision.reason);
   if (decision.action === "proxy") {
     const peer = choosePeer(live);
     if (!peer) throw new Error("没有加入的节点");
-    const stream = await openAcrossRebuild(live, peer, `udp ${name} ${port}`);
+    const stream = await openAcrossRebuild(live, peer, `udp ${name} ${port}`, { waitMs: linkOf(live).udpRebuildWaitMs });
     const events = new EventTarget();
     const socket = {
       send(data, _port, _host, cb) {
@@ -1680,23 +1878,40 @@ async function dialUdp(config, host, port) {
   return udp;
 }
 
-async function spliceTarget(socket, config, host, port) {
-  const remote = await dialTcp(config, host, port);
+async function spliceTarget(socket, config, host, port, identity) {
+  const remote = await dialTcp(config, host, port, {
+    identity: identity && identity.status
+      ? identity
+      : emptyIdentity(IDENTITY_STATUS.absent, "spliceTarget called without a flow identity"),
+  });
   pipe(socket, remote);
+}
+
+function identityForAcceptedSocket(socket, extras = {}, config = null) {
+  const flow = acceptedSocketFlow(socket, extras);
+  if (config?.identityProvider && typeof config.identityProvider.attribute === "function") {
+    ignoredPacketMetaPid(flow.packetMeta);
+    return config.identityProvider.attribute(flow);
+  }
+  return attributeLiveEntry(flow);
 }
 
 function handleHttp(socket, config) {
   socket.on("error", () => socket.destroy());
+  const identity = identityForAcceptedSocket(socket, { tables: ["tcp", "tcp6"] }, config);
   void serveHttpProxy(socket, {
     headerCap: linkOf(config).headerBytes,
     authorize: (lines) => httpAuthOk(lines, activeConfig || config),
-    openUpstream: (host, port) => dialTcp(activeConfig || config, host, port),
+    openUpstream: (host, port) => dialTcp(activeConfig || config, host, port, { identity }),
     count(name) {
       if (name === "smuggle") metrics.smuggle += 1;
       else if (name === "httpOk") metrics.httpOk += 1;
       else metrics.httpReject += 1;
     },
-  }).catch((err) => log(`http ${err.message || err}`));
+  }).catch((err) => {
+    log(`http ${err.message || err}`);
+    if (!socket.destroyed) socket.destroy();
+  });
 }
 
 function listenHost(config, inbound) {
@@ -1743,6 +1958,7 @@ function serveInbound(config, inbound) {
         material = ensureTlsMaterial();
       } catch (err) {
         const message = err.message || String(err);
+        noteListenerFailed();
         state.errors.push(message);
         log(message);
         return null;
@@ -1766,7 +1982,7 @@ function serveInbound(config, inbound) {
     });
     void tunnel.listening().then(() => {
       const suffix = outer.transport === "ws" || outer.transport === "wss" ? outer.wsPath : "";
-      state.listeners.push(`tunnel ${outer.transport} ${host}:${inbound.port}${suffix}`);
+      addListener(`tunnel ${outer.transport} ${host}:${inbound.port}${suffix}`);
       log(`监听词表 ${outer.transport} ${host}:${inbound.port}${suffix}`);
     });
     return tunnel;
@@ -1784,19 +2000,20 @@ function serveInbound(config, inbound) {
       return;
     }
     void (async () => {
-      const processName = await findProcess(socket.remotePort);
+      const identity = attributeLiveEntry(acceptedSocketFlow(socket, { tables: ["tcp", "tcp6"] }));
       const targetHost = inbound.targetHost;
       const targetPort = inbound.targetPort;
-      const decision = decide(activeConfig || config, { host: targetHost, ip: isIp(targetHost) ? targetHost : "", process: processName, port: String(targetPort), network: "tcp" });
+      const decision = decide(activeConfig || config, { host: targetHost, ip: isIp(targetHost) ? targetHost : "", port: String(targetPort), network: "tcp", identity });
       applyAction(socket, activeConfig || config, decision, targetHost, targetPort);
     })();
   });
   server.on("error", (err) => {
+    noteListenerFailed();
     state.errors.push(`${inbound.tag} ${inbound.port}: ${err.message}`);
     log(`入站失败 ${inbound.tag}: ${err.message}`);
   });
   server.listen(inbound.port, host, () => {
-    state.listeners.push(`${inbound.protocol} ${host}:${inbound.port}`);
+    addListener(`${inbound.protocol} ${host}:${inbound.port}`);
     log(`监听 ${inbound.protocol} ${host}:${inbound.port}`);
   });
   return server;
@@ -1819,24 +2036,26 @@ function transparentPort(config) {
   return found ? Number(found.port) : 12345;
 }
 
-function onTransparent(socket, config) {
-  socket.on("error", () => socket.destroy());
-  if (!admit(socket, config)) return;
-  const addon = loadSockopt();
+function originalDestOf(socket, config, addon = loadSockopt()) {
   const fd = socket._handle?.fd;
-  let dest = null;
   if (config.linux?.method === "tproxy" && socket.localAddress && socket.localPort) {
     // TPROXY keeps the original destination as the accepted socket's local address. Reading it
     // there does not depend on conntrack; SO_ORIGINAL_DST only answers when conntrack tracks the
     // flow (nat in use), and without it every tproxy TCP connection was reset.
-    dest = { host: String(socket.localAddress).replace(/^::ffff:/, ""), port: socket.localPort };
-  } else {
-    try {
-      dest = addon && fd != null ? addon.originalDest(fd) : null;
-    } catch {
-      dest = null;
-    }
+    // The destination is not an owner identity.
+    return { host: String(socket.localAddress).replace(/^::ffff:/, ""), port: socket.localPort };
   }
+  try {
+    return addon && fd != null ? addon.originalDest(fd) : null;
+  } catch {
+    return null;
+  }
+}
+
+function onTransparent(socket, config) {
+  socket.on("error", () => socket.destroy());
+  if (!admit(socket, config)) return;
+  const dest = originalDestOf(socket, config);
   if (!dest?.host || !dest.port) {
     socket.destroy();
     return;
@@ -1845,21 +2064,44 @@ function onTransparent(socket, config) {
     socket.destroy();
     return;
   }
+  const identity = identityForAcceptedSocket(socket, { tables: ["tcp", "tcp6"] }, config);
   metrics.transparent += 1;
   note({ action: "direct", reason: "原始目的" }, `${dest.host}:${dest.port}`);
-  void spliceTarget(socket, config, dest.host, dest.port).catch((err) => {
+  void spliceTarget(socket, config, dest.host, dest.port, identity).catch((err) => {
     log(`透明 ${dest.host}:${dest.port} 失败：${err.message || err}`);
     socket.destroy();
   });
 }
 
 function serveTransparent(config) {
+  if (config.mode === "system-forward" && platform() === "win32" && windowsMethodForwardKind(config.windows?.method).kind === "refuse") {
+    const message = invalidWindowsMethodMessage(config.windows?.method);
+    takeover.refused = message;
+    takeover.applied = false;
+    takeover.failed.push(message);
+    state.errors.push(message);
+    state.system = message;
+    log(message);
+    return;
+  }
+  if (config.mode === "system-forward" && platform() === "win32" && config.windows?.method === "wintun") {
+    const decision = wintunTakeoverDecision(assessWintunLoad({ platform: platform(), searchDirs: [here] }));
+    takeover.refused = decision.message;
+    takeover.applied = false;
+    takeover.failed.push(decision.message);
+    state.errors.push(decision.message);
+    state.system = decision.message;
+    log(decision.message);
+    return;
+  }
   if (config.mode === "system-forward" && platform() === "win32" && config.windows?.method === "windivert") {
     // Untested at runtime. There is no SO_ORIGINAL_DST equivalent here, so a listener on the
     // transparent port could not route anything; say so instead of silently black-holing TCP.
     const message = `WinDivert 模式在 Windows 上没有透明入口：${transparentPort(config)} 不监听，读不到原始目的地址。apply-forward.ps1 不会启动 lexis-windivert.exe。`;
     state.errors.push(message);
     log(message);
+    // R12-O1 report口径 only: do not refuse, do not skip applySystem/ps1, do not change exe start.
+    takeover.noTransparentEntry = true;
     return;
   }
   if (config.mode !== "system-forward" || platform() !== "linux" || config.linux?.method === "tun") return;
@@ -1875,7 +2117,7 @@ function serveTransparent(config) {
       server.close();
       return false;
     }
-    state.listeners.push(text);
+    addListener(text);
     takeover.labels.push(text);
     return true;
   };
@@ -1889,7 +2131,10 @@ function serveTransparent(config) {
       return;
     }
     const server = createTcp((socket) => onTransparent(socket, config));
-    server.on("error", (err) => log(`透明监听失败 ${err.message}`));
+    server.on("error", (err) => {
+      noteListenerFailed();
+      log(`透明监听失败 ${err.message}`);
+    });
     server.listen({ fd: opened.fd }, () => {
       if (label(server, `tproxy ${opened.port}`)) log(`透明监听 0.0.0.0:${opened.port}`);
     });
@@ -1897,7 +2142,10 @@ function serveTransparent(config) {
     return;
   }
   const server = createTcp((socket) => onTransparent(socket, config));
-  server.on("error", (err) => log(`重定向监听失败 ${err.message}`));
+  server.on("error", (err) => {
+    noteListenerFailed();
+    log(`重定向监听失败 ${err.message}`);
+  });
   server.listen(port, "127.0.0.1", () => {
     if (label(server, `redirect 127.0.0.1:${port}`)) log(`重定向监听 127.0.0.1:${port}`);
   });
@@ -1919,7 +2167,9 @@ function serveTransparentUdp(config) {
     takeover.failed.push(`UDP 透明监听失败：${err.message || err}`);
     return;
   }
-  const flows = new Map();
+  const tproxyOwner = nextUdpOwner("tproxy");
+  const tproxyEpoch = 1;
+  const table = udpFlowTable(config);
   const take = () => {
     for (;;) {
       let pkt = null;
@@ -1943,35 +2193,32 @@ function serveTransparentUdp(config) {
           continue;
         }
       }
-      const key = `${pkt.fromHost}:${pkt.fromPort}>${pkt.destHost}:${pkt.destPort}`;
-      let flow = flows.get(key);
-      if (!flow) {
-        flow = { send: null, queue: [] };
-        flows.set(key, flow);
-        const first = pkt;
-        const host = translateHost(config, first.destHost);
-        void dialUdp(config, host, first.destPort)
-          .then((remote) => {
-            flow.send = (data) => remote.send(Buffer.from(data), first.destPort, host, () => undefined);
-            remote.on("message", (msg) => {
-              try {
-                addon.sendUdp(opened.fd, Buffer.from(msg), first.fromHost, first.fromPort, first.destHost, first.destPort);
-              } catch (err) {
-                log(`UDP 回包失败：${err.message || err}`);
-              }
-            });
-            for (const data of flow.queue) flow.send(data);
-            flow.queue = [];
-          })
-          .catch((err) => {
-            flows.delete(key);
-            log(`UDP ${first.destHost}:${first.destPort} 失败：${err.message || err}`);
-          });
+      const host = translateHost(config, pkt.destHost);
+      if (!host) {
+        log(`UDP ${pkt.destHost}:${pkt.destPort} 失败：${FAKEIP6_UNMAPPED}`);
+        continue;
       }
-      if (pkt.data?.length) {
-        if (flow.send) flow.send(pkt.data);
-        else flow.queue.push(pkt.data);
-      }
+      if (!pkt.data?.length) continue;
+      const outcome = acceptUdpDatagram(table, {
+        entry: "tproxy",
+        owner: tproxyOwner,
+        epoch: tproxyEpoch,
+        tuple: canonicalTuple({ from: pkt.fromHost, fromPort: pkt.fromPort, dest: pkt.destHost, destPort: pkt.destPort }),
+        data: pkt.data,
+        dns: Number(pkt.destPort) === 53,
+        onMessage: (msg) => {
+          try {
+            addon.sendUdp(opened.fd, Buffer.from(msg), pkt.fromHost, pkt.fromPort, pkt.destHost, pkt.destPort);
+          } catch (err) {
+            log(`UDP 回包失败：${err.message || err}`);
+          }
+        },
+        open: async (deliver) => {
+          const remote = await dialUdp(config, host, pkt.destPort);
+          return datagramFlowHandle(remote, { port: pkt.destPort, host, deliver });
+        },
+      });
+      if (!outcome.accepted) log(`UDP ${pkt.destHost}:${pkt.destPort} 未入队：${outcome.reason}`);
     }
   };
   try {
@@ -1981,8 +2228,9 @@ function serveTransparentUdp(config) {
     return;
   }
   // U1b: reply senders are bound to original destinations; close them when takeover stops.
+  takeover.closers.push(() => table.closeOwned({ entry: "tproxy", owner: tproxyOwner, epoch: tproxyEpoch }));
   if (addon.closeUdpReplies) takeover.closers.push(() => addon.closeUdpReplies());
-  state.listeners.push(`tproxy-udp ${opened.port}`);
+  addListener(`tproxy-udp ${opened.port}`);
   takeover.labels.push(`tproxy-udp ${opened.port}`);
   log(`UDP 透明监听 0.0.0.0:${opened.port}`);
 }
@@ -2063,7 +2311,7 @@ async function serveDnsLocal(config) {
       Object.assign(dnsLocal, { listening: false, hijacked: false, hijacked6: false });
     });
     const label = `dns ${service.host}:${service.port}${service.port6 ? ` [${service.host6}]:${service.port6}` : ""}`;
-    state.listeners.push(label);
+    addListener(label);
     takeover.labels.push(label);
     log(`本机 DNS 服务 ${service.host}:${service.port}${service.port6 ? ` 和 [${service.host6}]:${service.port6}` : "（这台机器没有 IPv6，只听 IPv4）"}（UDP+TCP），${dnsLocal.fake ? "A 记录回假地址" : "dnsRedirect=false：全部查询按规则转发"}`);
   } catch (err) {
@@ -2086,15 +2334,19 @@ function dnsStatus(config) {
 function serveTun(config) {
   if (config.mode !== "system-forward" || platform() !== "linux" || config.linux?.method !== "tun") return;
   const addon = loadSockopt();
-  if (!addon) {
-    log("没有虚拟网卡模块");
+  if (!addon?.openTun) {
+    const message = "没有虚拟网卡模块";
+    log(message);
+    takeover.failed.push(message);
     return;
   }
   let opened;
   try {
     opened = addon.openTun("lexis0");
   } catch (err) {
-    log(`虚拟网卡没有起来：${err.message || err}`);
+    const message = `虚拟网卡没有起来：${err.message || err}`;
+    log(message);
+    takeover.failed.push(message);
     return;
   }
   const engine = lexiconEngine(config, (packet) => writeFd(opened.fd, packet, () => undefined));
@@ -2122,7 +2374,7 @@ function serveTun(config) {
     });
   };
   pull();
-  state.listeners.push(`tun ${opened.name}`);
+  addListener(`tun ${opened.name}`);
   takeover.labels.push(`tun ${opened.name}`);
   // r2b: a refused takeover closes the device (a non-persistent tun disappears with its fd).
   takeover.closers.push(() => closeSync(opened.fd));
@@ -2160,9 +2412,12 @@ function servePacketBridge(config) {
     });
     socket.on("close", () => engine.close());
   });
-  server.on("error", (err) => log(`包通道失败 ${err.message}`));
+  server.on("error", (err) => {
+    noteListenerFailed();
+    log(`包通道失败 ${err.message}`);
+  });
   server.listen(17891, "127.0.0.1", () => {
-    state.listeners.push("packet 127.0.0.1:17891");
+    addListener("packet 127.0.0.1:17891");
     log("包通道 127.0.0.1:17891");
   });
 }
@@ -2171,24 +2426,43 @@ function forwardScript(config, dnsPort = 0, dnsPort6 = 0) {
   const socks = (config.inbounds || []).find((item) => item.protocol === "socks")?.port || config.inbounds?.[0]?.port || 1080;
   const port = transparentPort(config);
   if (platform() === "win32") {
+    const winKind = windowsMethodForwardKind(config.windows?.method);
+    if (winKind.kind === "wintun") {
+      return wintunForwardScript(config, { socks, port });
+    }
+    if (winKind.kind === "refuse") {
+      return { file: "apply-forward.ps1", body: winKind.script };
+    }
     const gateway = String(config.windows?.gateway || "10.7.0.1").replace(/[^0-9a-fA-F:.]/g, "") || "10.7.0.1";
-    const winMethod = config.windows?.method === "windivert" ? "windivert" : "portproxy";
+    const winMethod = winKind.kind === "windivert" ? "windivert" : "portproxy";
     return {
       file: "apply-forward.ps1",
-      body: `$port = ${socks}
+      body: `$ErrorActionPreference = 'Stop'
+$ident = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($ident)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  Write-Output "LEXIS-REFUSE: 需要管理员权限"
+  exit 1
+}
+$port = ${socks}
 $proxy = ${port}
 $gateway = "${gateway}"
 $gates = @(${peerAddrs(config).map((host) => `"${host}"`).join(", ")})
 if ("${winMethod}" -eq "portproxy") {
   netsh interface portproxy add v4tov4 listenaddress=127.0.0.1 listenport=$port connectaddress=127.0.0.1 connectport=$port
+  if ($LASTEXITCODE -ne 0) {
+    Write-Output "LEXIS-REFUSE: portproxy 未能添加（exit $LASTEXITCODE）"
+    exit 1
+  }
   Write-Output "portproxy 只绑 127.0.0.1:$port，不向局域网公布"
+  Write-Output "LEXIS-APPLIED"
 } else {
   $exe = Join-Path $PSScriptRoot "lexis-windivert.exe"
   if (-not (Test-Path (Join-Path $PSScriptRoot "lexis-windivert.ready"))) {
     Write-Output "WinDivert 重定向没有启动：本进程在 Windows 上还读不到被改写连接的原始目的地址，127.0.0.1:$proxy 没有可用的透明入口，启动会让所有 TCP 断掉。"
   } elseif (Test-Path $exe) {
     Start-Process -FilePath $exe -ArgumentList (@("$proxy") + $gates) -WindowStyle Hidden
-    Write-Output "已启动 WinDivert 重定向到 127.0.0.1:$proxy。驱动要和程序放在一起。"
+    Write-Output "已启动 WinDivert 重定向到 127.0.0.1:$proxy。驱动要和程序放在一起。agent 尚无透明入口，不标记已接管。"
   } else {
     Write-Output "没有 lexis-windivert.exe。源码是旁边的 windivert-redirect.c，要用 WinDivert SDK 自己编译。驱动不在安装包里，这次没有改系统流量。"
   }
@@ -2197,21 +2471,19 @@ if ("${winMethod}" -eq "portproxy") {
     };
   }
   if (platform() === "android") {
+    const built = buildAndroidVpnSession(config);
     const session = {
-      method: "vpn",
-      mtu: config.android?.mtu || 1500,
-      address: config.android?.address || "10.7.0.2/32",
-      dns: config.android?.dns || "1.1.1.1",
-      routes: ["0.0.0.0/0"],
-      packet: "127.0.0.1:17891",
+      ...built,
       bypass: (GEOIP.private || []).concat(["127.0.0.0/8", "100.64.0.0/10", "224.0.0.0/4", ...peerAddrs(config).map((ip) => `${ip}/32`)]),
       processes: config.processes || [],
-      // Passed to LexisVpnService as intent extras so the agent's own tunnel dial is not captured.
-      disallowedApps: ["com.termux"],
       excludeRoutes: peerAddrs(config),
-      note: "LexisVpnService.kt 把 tun 上的 IP 包按 2 字节长度送到 packet。Termux 不能自己弹出 VPN 授权。disallowedApps 和 excludeRoutes 防止本进程连对端的连接被 VPN 收回来。",
+      // Compatibility aliases for the VpnService intent extras. Capture mode
+      // decides these lists; they are not a protect() substitute.
+      disallowedApps: built.builder?.disallowedApplications || [],
+      allowedApps: built.builder?.allowedApplications || [],
+      note: `${built.topology?.note || ""} LexisVpnService frames TUN packets to packet=127.0.0.1:17891. Termux cannot pop system VPN consent. protect() applies only to sockets the VPN process owns.`,
     };
-    return { file: "vpn-session.json", body: JSON.stringify(session, null, 2) };
+    return { file: "vpn-session.json", body: JSON.stringify(session, null, 2), refused: built.captureOk === false ? (built.refused || built.captureReasons?.join("; ")) : "" };
   }
   const mark = Number(config.linux?.mark) || 255;
   const table = Number(config.linux?.table) || 100;
@@ -2636,11 +2908,14 @@ if [ "$METHOD" = "tun" ]; then
     ip rule del lookup "$TABLE" priority 200 2>/dev/null || true
     ip rule add lookup "$TABLE" priority 200
     echo "虚拟网卡 lexis0 已起来。私网和对端地址走原来的路由。本进程出站要带 fwmark $MARK，否则会绕回去。"
+    dns_hijack
+    echo "LEXIS-APPLIED"
+    exit 0
   else
     echo "没有 ip 命令。进程仍会尝试打开 lexis0。"
+    dns_hijack
+    exit 0
   fi
-  dns_hijack
-  exit 0
 fi
 skip_nat() {
   for net in $NETS $PEERS; do
@@ -2694,6 +2969,7 @@ else
   echo "redirect 混合：TCP 走 nat REDIRECT 到 $PORT，UDP 走 TPROXY（$BACKEND）到同一端口，UDP 不再直连。私网和对端地址不转。本进程出站，包括连对端的那条，要带 fwmark $MARK。"
 fi
 dns_hijack
+echo "LEXIS-APPLIED"
 `,
   };
 }
@@ -2707,6 +2983,8 @@ function peerAddrs(config) {
   }
   return [...new Set(out)];
 }
+
+const wintunRuntime = { plan: null, journal: createWintunJournal(), runner: null };
 
 function applySystem(config) {
   if (config.mode !== "system-forward") {
@@ -2725,23 +3003,91 @@ function applySystem(config) {
       return;
     }
     execFile("sh", [path], { timeout: 8000 }, (err, stdout, stderr) => {
-      const text = `${stdout || ""}${stderr || ""}${err ? err.message : ""}`.trim();
-      const refused = /LEXIS-REFUSE: (.*)/.exec(text);
-      if (refused || err) {
-        refuseTakeover(config, refused ? refused[1] : `转发脚本失败：${text}`);
+      const parsed = interpretTakeoverScriptResult({ err, stdout, stderr });
+      const text = parsed.text;
+      if (parsed.hasRefuseMarker || parsed.hasError) {
+        refuseTakeover(config, parsed.refuseReason || `转发脚本失败：${text}`);
         return;
       }
-      const hijack = /LEXIS-DNS-HIJACK: (nft|xt)( v6)?/.exec(text);
-      if (dnsLocal.listening && hijack) Object.assign(dnsLocal, { hijacked: true, hijacked6: Boolean(hijack[2]), backend: hijack[1] });
-      else if (dnsLocal.wanted) dnsLocal.error ||= `53 劫持没有装上：${err ? err.message : /没有 root/.test(text) ? "没有 root，规则只写进了脚本文件，没有执行" : "脚本没有报告劫持"}`;
+      if (parsed.applied) takeover.applied = true;
+      if (dnsLocal.listening && parsed.hijack) Object.assign(dnsLocal, { hijacked: true, hijacked6: Boolean(parsed.hijack.v6), backend: parsed.hijack.backend });
+      else if (dnsLocal.wanted) dnsLocal.error ||= `53 劫持没有装上：${/没有 root/.test(text) ? "没有 root，规则只写进了脚本文件，没有执行" : "脚本没有报告劫持"}`;
       state.system = text || "已执行 Linux 转发脚本";
       log(state.system);
     });
     return;
   }
   if (script.file.endsWith(".ps1")) {
+    const winKind = windowsMethodForwardKind(config.windows?.method);
+    if (winKind.kind === "wintun") {
+      const plan = buildWintunStartupPlan({ config, platform: platform(), here, searchDirs: [here] });
+      wintunRuntime.plan = plan;
+      wintunRuntime.journal = createWintunJournal();
+      const decision = describeWintunStartup(plan);
+      if (plan.execute) {
+        wintunRuntime.runner = createExecFileRunner({ platform: platform(), execFile });
+        void runWintunStartup(plan, { runner: wintunRuntime.runner, journal: wintunRuntime.journal }).then((result) => {
+          if (result.refused || !result.started) {
+            const message = result.reason || decision.message;
+            takeover.refused = message;
+            takeover.applied = false;
+            state.system = message;
+            state.errors.push(message);
+            log(message);
+            return;
+          }
+          takeover.applied = true;
+          state.system = decision.message;
+          log(decision.message);
+          if (result.whenHelperGone) {
+            void Promise.resolve(result.whenHelperGone).then((info) => {
+              const message = `wintun helper 在 ready 之后退出：${info?.reason || "helper-exit-after-ready"}`;
+              takeover.refused = message;
+              takeover.applied = false;
+              state.system = message;
+              state.errors.push(message);
+              log(message);
+              return runWintunCleanup(wintunRuntime.journal, { runner: wintunRuntime.runner, reason: info?.reason || "helper-exit-after-ready" });
+            });
+          }
+        }).catch((err) => {
+          const message = `wintun 启动失败：${err?.message || err}`;
+          takeover.refused = message;
+          takeover.applied = false;
+          state.system = message;
+          state.errors.push(message);
+          log(message);
+          return runWintunCleanup(wintunRuntime.journal, { runner: wintunRuntime.runner, reason: "startup-exception" });
+        });
+        return;
+      }
+      takeover.refused = decision.message;
+      takeover.applied = false;
+      state.system = decision.message;
+      state.errors.push(decision.message);
+      log(decision.message);
+      return;
+    }
+    if (winKind.kind === "refuse" || winKind.execApply === false) {
+      const message = winKind.message || invalidWindowsMethodMessage(config.windows?.method);
+      takeover.refused = message;
+      takeover.applied = false;
+      state.system = message;
+      state.errors.push(message);
+      log(message);
+      return;
+    }
     execFile("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path], { timeout: 8000 }, (err, stdout, stderr) => {
-      state.system = `${stdout || ""}${stderr || ""}${err ? err.message : ""}`.trim() || "已执行 Windows 转发脚本";
+      const parsed = interpretTakeoverScriptResult({ err, stdout, stderr });
+      state.system = parsed.text || "已执行 Windows 转发脚本";
+      if (parsed.applied) takeover.applied = true;
+      else takeover.applied = false;
+      if (parsed.hasRefuseMarker || parsed.hasError) {
+        const message = parsed.refuseReason || state.system;
+        takeover.refused = message;
+        takeover.applied = false;
+        state.errors.push(message);
+      }
       log(state.system);
     });
     return;
@@ -2779,9 +3125,11 @@ function refuseTakeover(config, reason) {
   const message = `系统接管已拒绝启动（linux.method=${method}）：${reason}。没有装会改流量的规则，流量未被接管；不会只拦 TCP、让 UDP 直连。${hint}`;
   if (dnsLocal.wanted) dnsLocal.error ||= reason;
   takeover.refused = message;
+  takeover.applied = false;
   state.system = message;
   state.errors.push(message);
-  state.listeners = state.listeners.filter((item) => !takeover.labels.includes(item));
+  dropTakeoverListeners();
+  readinessStore.noteTakeoverRefused();
   for (const close of takeover.closers.splice(0)) {
     try {
       close();
@@ -2799,33 +3147,23 @@ function escapeHtml(value) {
   });
 }
 
-function loopbackHost(host) {
-  const value = String(host || "").trim().toLowerCase();
-  return value === "" || value === "127.0.0.1" || value === "::1" || value === "localhost";
-}
-
 function statusListen(config) {
-  const host = String(config.statusHost || "127.0.0.1").trim() || "127.0.0.1";
-  if (loopbackHost(host)) return host;
-  if (linkOf(config).allowLan || String(config.statusToken || "").trim()) return host;
-  if (!statusListen.clamped) {
+  const requested = String(config.statusHost || "127.0.0.1").trim() || "127.0.0.1";
+  const resolved = resolveStatusListen(config);
+  if (!loopbackHost(requested) && resolved === "127.0.0.1" && !statusListen.clamped) {
     statusListen.clamped = true;
     log("状态页改绑 127.0.0.1。要听更宽的地址，先打开允许局域网，并填写状态口令");
   }
-  return "127.0.0.1";
-}
-
-function metricsAllowed(config, req, url) {
-  if (loopbackHost(statusListen(config))) return true;
-  const token = String(config.statusToken || "").trim();
-  if (!token) return false;
-  const header = String(req.headers?.authorization || "");
-  const bearer = /^Bearer\s+(\S+)/i.exec(header);
-  const presented = bearer ? bearer[1] : String(url.searchParams.get("token") || "");
-  return sameSecret(presented, token);
+  return resolved;
 }
 
 function startStatus(config) {
+  statusOwnerEpoch += 1;
+  readinessStore.setNow(Number(process.hrtime.bigint() / 1000000n));
+  readinessStore.changeOwner(statusOwnerEpoch);
+  syncReadinessPeers(config);
+  // Minimal PR011 wiring: default off. Uses the already-effective startup config only.
+  const diagWiring = createAgentDiagWiring(config);
   const server = createHttp((req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
     if (url.pathname === "/health") {
@@ -2836,6 +3174,54 @@ function startStatus(config) {
     if (!metricsAllowed(config, req, url)) {
       res.writeHead(401, { "content-type": "text/plain; charset=utf-8" });
       res.end("需要状态口令\n");
+      return;
+    }
+    if (url.pathname === "/ready") {
+      if (String(req.method || "GET").toUpperCase() !== "GET") {
+        res.writeHead(405, { "content-type": "text/plain; charset=utf-8", allow: "GET" });
+        res.end("Method Not Allowed\n");
+        return;
+      }
+      try {
+        const nowMonoMs = Number(process.hrtime.bigint() / 1000000n);
+        const live = activeConfig || config;
+        // `config` is the already-effective startup config closed over by startStatus.
+        // Hot-reload may change activeConfig.mode; that must not change report context.
+        const ctx = reportContextFromStartedConfig(config, live);
+        const plat = readinessPlatform();
+        const facts = readinessStore.snapshotFacts({
+          role: ctx.role,
+          mode: ctx.mode,
+          platform: plat,
+          heartbeatSec: live.heartbeatSec,
+          heartbeatValidated: heartbeatValidated(live.heartbeatSec),
+          takeoverRefused: Boolean(takeover.refused),
+          takeoverApplied: Boolean(takeover.applied) && !takeover.refused,
+          takeoverNoTransparentEntry: Boolean(takeover.noTransparentEntry) && !takeover.refused,
+          dnsListening: Boolean(dnsLocal.listening),
+          dnsHijacked: Boolean(dnsLocal.listening && dnsLocal.hijacked && !takeover.refused),
+          listenerFailedCount,
+        });
+        const snapshot = buildInProcessSnapshot(facts, nowMonoMs);
+        const report = evaluateReadiness({ ...snapshot, barriers: facts.barriers, nowMonoMs });
+        const payload = httpReadyPayload(report);
+        // In-process only: same report as this /ready response. Never fetch /ready.
+        // Inner catch so wiring faults cannot turn this handler into fail-closed 500.
+        try {
+          if (diagWiring.enabled) {
+            const token = config && config.link && typeof config.link.token === "string" ? config.link.token : "";
+            diagWiring.observe({ report, nowMonoMs, tokens: token ? [token] : [] });
+          }
+        } catch {
+          /* ignore: diagnostics must not affect /ready */
+        }
+        res.writeHead(payload.status, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(payload.body));
+      } catch {
+        const body = failClosedReport({ reasonCode: "internal_error" });
+        res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(body));
+      }
       return;
     }
     if (url.pathname === "/metrics") {
@@ -2933,6 +3319,8 @@ ul{padding-left:1.1rem} li span{color:#b4bbae}
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(body);
   });
+  // R10-O1: do not attach an error listener here. Status-port conflicts must
+  // remain uncaught (pre-r2 crash). Status-page failures are not datapath listener failures.
   server.listen(config.statusPort || 17890, statusListen(config));
   return server;
 }
@@ -2969,11 +3357,12 @@ function serveReverse(door) {
     })();
   });
   server.on("error", (err) => {
+    noteListenerFailed();
     state.errors.push(`反向 ${door.port}: ${err.message}`);
     log(`反向入口失败 ${door.service}: ${err.message}`);
   });
   server.listen(door.port, host, () => {
-    state.listeners.push(`reverse ${host}:${door.port} ${door.peer}:${door.service}`);
+    addListener(`reverse ${host}:${door.port} ${door.peer}:${door.service}`);
     log(`反向 ${host}:${door.port} → ${door.peer} 的 ${door.service}`);
   });
   return server;
@@ -3048,9 +3437,23 @@ function watchConfig() {
     }
     if (mtime === last) return;
     last = mtime;
+    let recordedStatic = false;
+    let next;
     try {
-      const next = loadConfig();
-      requireRole(next);
+      try {
+        next = loadConfig();
+      } catch (err) {
+        readinessStore.noteStaticFailed("config_reload_failed");
+        recordedStatic = true;
+        throw err;
+      }
+      try {
+        requireRole(next);
+      } catch (err) {
+        recordStaticFromConfig(next);
+        recordedStatic = true;
+        throw err;
+      }
       const prevPeers = peerList(activeConfig || {});
       const nextById = new Map(peerList(next).filter((peer) => peer.id).map((peer) => [peer.id, String(peer.publicRawB64 || "")]));
       activeConfig = next;
@@ -3064,14 +3467,20 @@ function watchConfig() {
         lexSessions.delete(peer.id);
         inboundSessions.get(peer.id)?.shutdown?.();
         inboundSessions.delete(peer.id);
+        readinessStore.outboundClosed(peer.id, pending);
+        readinessStore.inboundClosed(peer.id);
         void Promise.resolve(pending).then((session) => session?.shutdown?.()).catch(() => undefined);
         log(nowKey == null ? `节点 ${peer.id} 已从名单摘掉` : `节点 ${peer.name || peer.id} 的公钥变了，旧会话已断开`);
       }
+      syncReadinessPeers(next);
+      recordStaticFromConfig(next);
+      recordedStatic = true;
       keepPeers();
       bootReverses();
       log("配置已热加载");
     } catch (err) {
-      log(`配置没读上：${err.message || err}`);
+      if (!recordedStatic) readinessStore.noteStaticFailed("config_reload_failed");
+      log(`配置没读上：${formatStaticReloadLog(err, reloadLogTokens(activeConfig, next))}`);
     }
   }, 1000);
   timer.unref?.();
@@ -3090,7 +3499,7 @@ function selfCheck() {
     extras: "",
   };
   const a = decide(sample, { host: "www.baidu.com" });
-  const b = decide(sample, { host: "example.com", process: "ssh" });
+  const b = decide(sample, { host: "example.com", identity: matchedIdentity({ process: "ssh", source: "self-check" }) });
   const c = decide(sample, { ip: "10.0.0.8" });
   remoteGeosite = "only.remote.test\n";
   const d = decide(
@@ -3187,8 +3596,54 @@ function selfCheck() {
     console.error("metrics check failed");
     process.exit(1);
   }
+  const wintunProxyDown = classifyWintunPacket(
+    buildTcpPacket({ src: "10.0.0.8", dst: "9.9.9.9", sport: 40000, dport: 443, seq: 1, ack: 0, flags: 2 }),
+    { linkUp: false, decide: () => ({ action: "proxy", reason: "default" }), peerAddrs: ["203.0.113.8"] },
+  );
+  const wintunDirectDown = classifyWintunPacket(
+    buildTcpPacket({ src: "10.0.0.8", dst: "9.9.9.9", sport: 40000, dport: 443, seq: 1, ack: 0, flags: 2 }),
+    { linkUp: false, decide: () => ({ action: "direct", reason: "explicit direct" }) },
+  );
+  const wintunLoad = assessWintunLoad({ platform: platform(), files: {} });
+  const wintunScript = wintunForwardScript({ windows: { method: "wintun", gateway: "10.7.0.1" }, peers: [{ endpoint: "203.0.113.8:443" }] }, { socks: 1080, port: 12345 }).body;
+  if (wintunProxyDown.disposition !== "fail-close" || wintunProxyDown.failClosed !== true || wintunDirectDown.action !== "direct" || wintunDirectDown.failClosed !== false) {
+    console.error("wintun fail-close check failed", wintunProxyDown, wintunDirectDown);
+    process.exit(1);
+  }
+  if (wintunLoad.ready || wintunLoad.canLoadDriver || wintunLoad.wouldInstall || !wintunLoad.canSimulate) {
+    console.error("wintun feasibility check failed", wintunLoad);
+    process.exit(1);
+  }
+  if (/netsh\s+interface\s+portproxy/i.test(wintunScript) || /add v4tov4/i.test(wintunScript) || /lexis-windivert/i.test(wintunScript) || !/拒绝/.test(wintunScript)) {
+    console.error("wintun forward script must refuse without a fixed-port relay or WinDivert");
+    process.exit(1);
+  }
+  const invalidKind = windowsMethodForwardKind("socks");
+  const invalidScript = invalidKind.script || "";
+  if (invalidKind.kind !== "refuse" || invalidKind.fallbackToPortproxy || invalidKind.execApply || /netsh\s+interface\s+portproxy/i.test(invalidScript) || /add v4tov4/i.test(invalidScript)) {
+    console.error("unknown windows.method must refuse and must not fall back to portproxy", invalidKind);
+    process.exit(1);
+  }
+  const startupPlan = buildWintunStartupPlan({
+    config: { windows: { method: "wintun", gateway: "10.7.0.1" }, peers: [{ endpoint: "203.0.113.8:443" }] },
+    platform: platform(),
+    here,
+  });
+  if (startupPlan.ready || startupPlan.execute || startupPlan.canNative || startupPlan.canRoute) {
+    console.error("wintun product startup must stay not-ready and not-executing by default", startupPlan);
+    process.exit(1);
+  }
+  if ((startupPlan.argv || []).includes("--allow-native") || (startupPlan.argv || []).includes("--create-adapter")) {
+    console.error("default helper argv must not enable native or CreateAdapter", startupPlan.argv);
+    process.exit(1);
+  }
+  if (startupPlan.pidAttribution !== "CALLABLE_COMPILED_UNVERIFIED_NOT_RUN" || startupPlan.sequence[0] !== "verify-pin-path") {
+    console.error("wintun startup plan is missing the documented sequence or PID status");
+    process.exit(1);
+  }
   console.log("lexis-agent check ok");
 }
+
 
 let unhandledCount = 0;
 // 3.0.3 backstop: a stray rejection in a packet/stream path must not kill a long-running
@@ -3210,15 +3665,33 @@ async function main() {
   if (process.argv.includes("--gen-token")) {
     const t = genToken();
     console.log(t);
-    console.error("# 128-bit token (base64url). Put it in link.token on BOTH ends. Do not reuse across unrelated deployments.");
+    console.error("# 32-byte CSPRNG token, unpadded base64url (43 chars). Put it in link.token on BOTH ends. The existing 128 charset heuristic still applies and is not a cryptographic entropy proof. Do not reuse across unrelated deployments.");
     return;
   }
   installUnhandledGuard();
   const config = await unlockIdentity(loadConfig());
   requireRole(config);
+  if (ipv6FakeIpEnabled(config)) {
+    const tables = readHostIpv6Tables();
+    if (!tables.ok) {
+      console.error(`${FAKEIP6_POOL_CONFLICT}: host ip -6 tables unavailable (${tables.routes.error || tables.addrs.error || "unknown"}); not taking over`);
+      process.exit(1);
+    }
+    const applied = applyIpv6FakePool(config, {
+      persist: true,
+      routesText: tables.routes.text,
+      addrText: tables.addrs.text,
+    });
+    if (applied.conflict?.conflict) {
+      console.error(`${FAKEIP6_POOL_CONFLICT}: ${(applied.conflict.with || []).join(", ")}`);
+      process.exit(1);
+    }
+    if (applied.persist) config.dns = { ...(config.dns || {}), ipv6Pool: applied.pool };
+  }
   activeConfig = config;
   setFrameOptions({ maxExpansion: config?.frame?.maxExpansion, smallFramePolicy: config?.frame?.smallFramePolicy, coalesceTarget: config?.frame?.coalesceTarget, dte: config?.frame?.dte, dteCheck: config?.frame?.dteCheck });
   state.config = config;
+  syncReadinessPeers(config);
   tighten(configPath);
   tighten(join(dirname(configPath), "lexis.seal.json"));
   tighten(join(dirname(configPath), "lexis.passphrase"));
@@ -3228,8 +3701,10 @@ async function main() {
   }
   try {
     requireToken(config);
+    recordStaticFromConfig(config);
     { const l = linkOf(config); if (l.maxConns < l.maxHalfOpen) log(`提示：link.maxConns=${l.maxConns} 小于 link.maxHalfOpen=${l.maxHalfOpen}，半开中的连接也占 maxConns，实际半开上限会被它截住；建议 maxConns ≥ maxHalfOpen + 平时会话数（默认 1024 / 512）`); }
   } catch (err) {
+    readinessStore.noteStaticFailed(classifyStaticConfig(config).reasonCode);
     console.error(err.message || err);
     process.exit(1);
   }
@@ -3259,7 +3734,9 @@ async function main() {
   const timer = setInterval(beat, Math.max(5, config.heartbeatSec || 15) * 1000);
   const stop = () => {
     clearInterval(timer);
-    process.exit(0);
+    Promise.resolve(runWintunCleanup(wintunRuntime.journal, { runner: wintunRuntime.runner, reason: "process-stop" }))
+      .catch((err) => log(`wintun 退出清理失败：${err?.message || err}`))
+      .finally(() => process.exit(0));
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
@@ -3283,4 +3760,14 @@ if (isDirectRun()) {
   });
 }
 
-export { isBlockedAddress, assessTarget, serveInbound };
+function ipv6ObservationSnapshot() {
+  const copy = (map) => Object.fromEntries(map.entries());
+  return {
+    rx: copy(ipv6Stats.rx),
+    drop: copy(ipv6Stats.drop),
+    open: copy(ipv6Stats.open),
+    unparsed: copy(ipv6Stats.unparsed),
+  };
+}
+
+export { isBlockedAddress, assessTarget, serveInbound, decide, attributeLiveEntry, handleHttp, onTransparent, spliceTarget, originalDestOf, identityForAcceptedSocket, ipv6ObservationSnapshot };

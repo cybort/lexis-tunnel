@@ -35,7 +35,7 @@ function bbsWordsMin(n: number): number {
 
 /** Wire protocol identity. Deliberately NOT sent on the wire (a version byte is a fingerprint);
  *  both ends must run the same protocol. Incompatible with 1.8.0 (lexis-codebook-ctr-v1). */
-export const PROTOCOL = { name: "lexis-hctr2-bb-k-v4s", version: 4, agent: "4.1.0" } as const;
+export const PROTOCOL = { name: "lexis-hctr2-bb-k-v4s", version: 4, agent: "4.1.1" } as const;
 
 /** frame.dte (v4). Default "bb-k-v4s" (see isV4s below). "bb-k-v4" (scheme K, the 4.0.0 default, now an explicit fallback): surjective bits-back over ONE public word
  * model, tail bits from a key-derived stream, re-seal on open. "bb-v4" is the A0 fallback
